@@ -158,8 +158,10 @@ app.addHook('onRequest', async (req, reply) => {
       error: 'Host header not allowed',
       host: parseHost(req.headers.host) || null,
       forwardedHost: req.headers['x-forwarded-host'] || null,
-      hint: '反代部署请把对外域名加入 PANEL_ALLOWED_HOSTS（.env 逗号分隔，支持 *.example.com），改完用 docker compose up -d 重建容器（不是 restart）使其生效',
+      // 要加的是面板收到的 Host：反代把 Host 改写成多段内部域名时不看 X-Forwarded-Host（移植上游 19b0d17）
+      hint: '反代部署请把上面 host 的值（通常就是对外域名）加入 PANEL_ALLOWED_HOSTS（.env 逗号分隔，支持 *.example.com），改完用 docker compose up -d 重建容器（不是 restart）使其生效',
     });
+    return reply;
   }
 });
 
@@ -469,8 +471,10 @@ app.post('/api/admin/instances', async (req, reply) => {
   if (!admin) return;
   const { name, reuseVolume, appType } = (req.body as any) ?? {};
   const allowedUserIds = Array.isArray((req.body as any)?.allowedUserIds) ? (req.body as any).allowedUserIds : [];
-  if (!name || String(name).trim().length === 0 || String(name).length > 30) {
-    return reply.code(400).send({ error: '实例名称为 1-30 个字符' });
+  // 名称可留空（自动命名为「微信 1」这类，移植上游 972d0c3）
+  const instName = typeof name === 'string' ? name.trim() : '';
+  if (instName.length > 30) {
+    return reply.code(400).send({ error: '实例名称最多 30 个字符' });
   }
   if (appType !== undefined && !APP_TYPES.includes(appType)) {
     return reply.code(400).send({ error: '不支持的应用类型' });
@@ -487,7 +491,7 @@ app.post('/api/admin/instances', async (req, reply) => {
     }
     reuseVolumeName = reuseVolume;
   }
-  const inst = createInstance(String(name), admin.id, allowedUserIds, reuseVolumeName, type);
+  const inst = createInstance(instName, admin.id, allowedUserIds, reuseVolumeName, type);
   appendPanelLog(
     'INFO',
     `创建实例「${inst.name}」(${type}, id=${inst.id}) by ${admin.username}${reuseVolumeName ? ` · 复用卷 ${reuseVolumeName}` : ''} → 开始创建容器（镜像缺失会自动拉取，首次较慢）`,

@@ -24,6 +24,8 @@ services:
       # 实例资源相关（见 .env.example）：GPU 硬件编码默认关闭（避免 WSL2/虚拟 GPU 下 Xvnc 内存暴涨）；
       # 可选给每个实例设内存上限（GiB），0=不限制；watchdog 双阈值（soft 柔和自愈 / hard 强制重启）+ 巡检间隔。
       - WOC_ENABLE_GPU=${WOC_ENABLE_GPU:-}
+      # 宿主内核禁用了 IPv6 时实例 nginx 起不来；面板会自动检测，检测不到时可设 1 强制（见 .env.example）
+      - WOC_DISABLE_IPV6=${WOC_DISABLE_IPV6:-}
       # 实例接入的 Docker 网络：默认自动建一个实例专用网络（woc-instances）并把面板接上，与同网其它服务隔离；一般不用填
       - WOC_DOCKER_NETWORK=${WOC_DOCKER_NETWORK:-}
       - WOC_INSTANCE_NETWORK=${WOC_INSTANCE_NETWORK:-}

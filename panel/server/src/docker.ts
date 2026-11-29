@@ -25,6 +25,9 @@ const SHM_SIZE = 1024 * 1024 * 1024; // 1gb
 // 真实可用 GPU 想启用硬件编码：面板侧设 WOC_ENABLE_GPU=1，并让面板可见宿主 /dev/dri
 // （如同摄像头，把宿主 /dev 挂到 /host-dev，或设 WOC_DRI_DEVICES 显式指定）。
 const ENABLE_GPU = process.env.WOC_ENABLE_GPU === '1';
+// #134（移植上游 f6ec3f6）：宿主内核禁用 IPv6（ipv6.disable=1）时，实例 nginx 默认 `listen [::]` 绑定失败，
+// 远程桌面全挂。同一内核下所有容器看到的 /proc/net/if_inet6 一致；也可用 WOC_DISABLE_IPV6=1 强制。
+const NO_IPV6 = /^(1|true|yes)$/i.test(process.env.WOC_DISABLE_IPV6 || '') || (process.platform === 'linux' && !existsSync('/proc/net/if_inet6'));
 
 // 可选：给每个实例容器设内存上限（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
 // 默认 0 = 不限制（保持原行为）。命中上限时容器内 OOM 杀进程、由 s6 自动重启 VNC。
@@ -355,6 +358,8 @@ function envList(inst: Instance): string[] {
   ];
   // baseimage 仅检查该变量是否「已设置」（值无关），设上即不再给 Xvnc 加 -hw3d。
   if (!ENABLE_GPU) env.push('DISABLE_DRI=1');
+  // baseimage 的 init-nginx 同样只看是否已设置：设了就从 nginx 配置里删掉 `listen [::]`（#134）。
+  if (NO_IPV6) env.push('DISABLE_IPV6=1');
   // 透传 os 伪装开关给容器内的 00-woc-identity 钩子（决定是否把 /etc/os-release 改成 deepin）。
   env.push(`WOC_SPOOF_OS=${SPOOF_OS ? '1' : '0'}`);
   // v1.2.0 多应用：透传应用类型给 02-woc-app 钩子（写入 /config/.woc-app，autostart 据此启动）。

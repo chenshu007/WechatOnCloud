@@ -40,6 +40,7 @@ import {
 } from './store.js';
 import {
   waitForDocker,
+  recoverInterruptedRestores,
   ensureNetwork,
   ensureRunning,
   runInstance,
@@ -1762,6 +1763,8 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
 
 // 等待 Docker 就绪（socket-proxy 晚到几秒时避免启动探测落空，移植自上游 b0ff007）
 await waitForDocker();
+// 上次整卷恢复被面板重启打断的，先收尾再拉起实例（移植自上游 d3f0eee）
+await recoverInterruptedRestores(listInstances().map((p) => findInstance(p.id)!).filter(Boolean));
 // 探测面板网络 + 重启后把已登记实例的容器拉起来
 await ensureNetwork().catch(() => {});
 // WOC_BOOT_NO_AUTOSTART：逗号分隔的实例 ID。面板启动时不去拉起这些实例，保持它们当时的运行 / 停止状态

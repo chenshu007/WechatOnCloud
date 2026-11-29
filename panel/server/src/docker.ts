@@ -65,35 +65,217 @@ function realisticMac(id: string): string {
 
 const docker = new Docker(); // 默认连 /var/run/docker.sock
 
-// 面板自身所在的 docker 网络名；新实例都 attach 到它，便于按容器名互访。
-let networkName: string | null = process.env.WOC_DOCKER_NETWORK || null;
+// 实例接入的 docker 网络名。默认是实例专用网络（见 ensureNetwork）；WOC_DOCKER_NETWORK 显式指定时用指定的。
+const EXPLICIT_NETWORK = (process.env.WOC_DOCKER_NETWORK || '').trim() || null;
+const INSTANCE_NETWORK = (process.env.WOC_INSTANCE_NETWORK || '').trim() || 'woc-instances';
+let networkName: string | null = null;
 
 export type RuntimeState = 'running' | 'stopped' | 'missing';
 
-// 启动时探测面板自身网络（容器内 hostname = 容器短 id）。失败不致命：
-// 退回 WOC_DOCKER_NETWORK 或 null（null 时用 docker 默认 bridge，靠 IP 不靠名字会有问题，故尽量探测成功）。
-export async function ensureNetwork(): Promise<string | null> {
-  if (networkName) return networkName;
-  // 找到「面板自身容器」以读取它所在网络，新建实例就接到同一网络，反代才能按容器名访问到实例。
-  // 候选依次：① 容器 hostname（默认 = 自身短 ID）② 已知面板容器名。
-  // 关键兜底：面板经「一键更新」自更新后，其 hostname 可能被复刻成【旧容器 ID】（已删除），① 会 404，
-  // 这时必须按容器名 ② 找到自己，否则探测失败→新建/重启的实例落到默认 bridge 网络→反代按名访问不到→502 黑屏。
-  const candidates = [hostname(), process.env.WOC_PANEL_CONTAINER || 'woc-panel'];
+// 面板自身容器的完整 ID：docker 把 /etc/hostname、/etc/hosts、/etc/resolv.conf 从
+// <数据目录>/containers/<id>/ 绑定挂进容器，mountinfo 里带着这个 ID，与容器名、hostname 都无关（移植上游 2cb3f1e）。
+function selfIdFromMounts(): string | null {
+  try {
+    const m = readFileSync('/proc/self/mountinfo', 'utf8').match(
+      /\/([0-9a-f]{64})\/(?:userdata\/)?(?:hostname|hosts|resolv\.conf) \/etc\//,
+    );
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+// 找到「面板自身容器」：依次尝试 mountinfo 容器 ID → hostname → WOC_PANEL_CONTAINER/woc-panel。
+export async function inspectSelf(): Promise<any | null> {
+  const candidates = [selfIdFromMounts(), hostname(), process.env.WOC_PANEL_CONTAINER || 'woc-panel'];
   for (const cand of candidates) {
     if (!cand) continue;
     try {
-      const info = await docker.getContainer(cand).inspect();
-      const nets = Object.keys(info.NetworkSettings?.Networks || {}).filter((n) => n !== 'none' && n !== 'host');
-      if (nets.length > 0) {
-        networkName = nets[0];
-        return networkName;
-      }
+      return await docker.getContainer(cand).inspect();
     } catch {
       /* 该候选找不到/读不到，尝试下一个 */
     }
   }
+  return null;
+}
+
+const netsOf = (self: any): string[] =>
+  Object.keys(self?.NetworkSettings?.Networks || {})
+    .filter((n) => n !== 'none' && n !== 'host')
+    .sort();
+async function selfNetworks(): Promise<string[] | null> {
+  const self = await inspectSelf();
+  return self ? netsOf(self) : null;
+}
+
+// socket-proxy 拒绝时 docker 报错里带着整页 HTML，写日志前去掉标签压成一行（移植上游 b1033a6）
+const oneLine = (s: string): string => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+
+const networkWarned = new Set<string>();
+function warnNetworkOnce(key: string, msg: string): void {
+  if (networkWarned.has(key)) return;
+  networkWarned.add(key);
+  appendPanelLog('WARN', msg);
+}
+
+// ---------- 实例专用网络（移植上游 5ba0d20） ----------
+// 实例只接入专用网络（默认 woc-instances），面板以 GwPriority=-1 接上，与同网其他容器和面板自身隔离。
+let isolatedNet: { subnet: string; gateway: string } | null = null;
+
+async function attachSelfToInstanceNetwork(self: any): Promise<void> {
+  const net = docker.getNetwork(INSTANCE_NETWORK);
+  let info: any = await net.inspect().catch((e: any) => {
+    if (e?.statusCode === 404) return null;
+    throw e;
+  });
+  if (!info) {
+    await docker
+      .createNetwork({ Name: INSTANCE_NETWORK, Driver: 'bridge', CheckDuplicate: true, Labels: { 'com.wechatoncloud.role': 'instances' } } as any)
+      .catch((e: any) => {
+        if (e?.statusCode !== 409) throw e;
+      });
+    info = await net.inspect();
+    appendPanelLog('INFO', `已创建实例专用网络 ${INSTANCE_NETWORK}，之后新建 / 重启的实例都接到这里，与面板所在的其它网络隔离`);
+  }
+  if (!netsOf(self).includes(INSTANCE_NETWORK)) {
+    try {
+      await net.connect({ Container: self.Id, EndpointConfig: { GwPriority: -1 } } as any);
+    } catch (e: any) {
+      if (!/already exists|already attached/i.test(String(e?.message))) throw e;
+    }
+  }
+  const cfg = (info?.IPAM?.Config || []).find((c: any) => c?.Subnet && !String(c.Subnet).includes(':'));
+  isolatedNet = cfg ? { subnet: String(cfg.Subnet), gateway: String(cfg.Gateway || '') } : null;
+}
+
+// 请求是否来自实例专用网络（网关除外：经宿主转发进来的请求源地址是网关）。
+export function isFromInstanceNetwork(addr: string | undefined): boolean {
+  if (!isolatedNet || !addr) return false;
+  const ip = addr.replace(/^::ffff:/, '');
+  if (!ip || ip === isolatedNet.gateway || ip.includes(':')) return false;
+  const [base, bits] = isolatedNet.subnet.split('/');
+  const toInt = (x: string) => x.split('.').reduce((a, o) => (a << 8) + (Number(o) & 255), 0) >>> 0;
+  const n = Number(bits);
+  if (!(n >= 0 && n <= 32)) return false;
+  const mask = n === 0 ? 0 : (~0 << (32 - n)) >>> 0;
+  return ((toInt(ip) & mask) >>> 0) === ((toInt(base) & mask) >>> 0);
+}
+
+export function instanceNetworkName(): string | null {
+  return isolatedNet ? INSTANCE_NETWORK : null;
+}
+
+// 面板容器被 compose / 外部工具重建后运行时接上的专用网络会丢失：启动后补查并每 2 分钟复查。
+export function watchInstanceNetwork(): void {
+  if (EXPLICIT_NETWORK) return;
+  const tick = async () => {
+    const self = await inspectSelf().catch(() => null);
+    if (!self || netsOf(self).includes(INSTANCE_NETWORK)) return;
+    const was = networkName === INSTANCE_NETWORK;
+    try {
+      await attachSelfToInstanceNetwork(self);
+      networkName = INSTANCE_NETWORK;
+      appendPanelLog(
+        was ? 'WARN' : 'INFO',
+        was
+          ? `面板不在实例专用网络 ${INSTANCE_NETWORK} 上了（容器被重建过？），已重新接上`
+          : `已接入实例专用网络 ${INSTANCE_NETWORK}，之后新建 / 重启的实例都接到这里`,
+      );
+    } catch (e: any) {
+      if (was) appendPanelLog('ERROR', `面板重新接入实例专用网络 ${INSTANCE_NETWORK} 失败：${oneLine(String(e?.message || e))}`);
+    }
+  };
+  setTimeout(() => void tick(), 15_000).unref();
+  setInterval(() => void tick(), 2 * 60 * 1000).unref();
+}
+
+// 探测/准备实例接入的 Docker 网络：优先实例专用网络；WOC_DOCKER_NETWORK 显式指定时用指定的；
+// 都不行时退回面板自身所在的非 bridge 网络。
+let ensuring: Promise<string | null> | null = null;
+export function ensureNetwork(): Promise<string | null> {
+  if (networkName) return Promise.resolve(networkName);
+  if (!ensuring) ensuring = resolveNetwork().finally(() => (ensuring = null));
+  return ensuring;
+}
+async function resolveNetwork(): Promise<string | null> {
+  if (EXPLICIT_NETWORK) return (networkName = EXPLICIT_NETWORK);
+  const self = await inspectSelf();
+  if (self) {
+    try {
+      await attachSelfToInstanceNetwork(self);
+      return (networkName = INSTANCE_NETWORK);
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      warnNetworkOnce(
+        'isolation',
+        `没能建立实例专用网络 ${INSTANCE_NETWORK}（${oneLine(msg)}），实例暂时仍接到面板所在的网络、与同网络的其它容器互通。` +
+          (/403|forbidden|denied/i.test(msg) ? '多见于 socket-proxy 加固部署没开放 NETWORKS 权限，见 doc/安全加固.md' : ''),
+      );
+    }
+  }
+  const nets = self ? netsOf(self) : null;
+  const pick = nets?.find((n) => n !== 'bridge') || nets?.[0] || null;
+  if (pick === 'bridge') {
+    warnNetworkOnce(
+      'bridge',
+      '面板在 Docker 默认 bridge 网络上，该网络不能按容器名互访，实例桌面会打不开（502）。' +
+        '请用 docker compose 部署（自带独立网络），或把面板接到自定义网络后重建面板',
+    );
+  }
+  if (pick) {
+    networkName = pick;
+    return networkName;
+  }
   console.warn('[docker] 无法探测面板网络（本地开发或缺少 docker.sock 时正常）');
-  return networkName;
+  warnNetworkOnce(
+    'none',
+    nets
+      ? '面板容器没有可用的 Docker 网络，新建/重启的实例将落到默认 bridge，桌面会打不开（502）'
+      : '找不到面板自身容器，无法确定它所在的 Docker 网络，新建/重启的实例将落到默认 bridge，桌面可能打不开（502）。' +
+          '可在 .env 设 WOC_DOCKER_NETWORK=<面板所在网络名> 后 docker compose up -d',
+  );
+  return null;
+}
+
+// 启动时体检一次（只记日志、不动实例）：检查显式网络、失联实例（#103）以及还在共享网络上的老实例。
+export async function checkInstanceNetworks(instances: Instance[]): Promise<void> {
+  const nets = await selfNetworks();
+  if (!nets) return;
+  if (EXPLICIT_NETWORK && !nets.includes(EXPLICIT_NETWORK)) {
+    warnNetworkOnce(
+      'explicit',
+      `WOC_DOCKER_NETWORK=${EXPLICIT_NETWORK}，但面板自己不在这个网络上（面板所在：${nets.join(', ') || '无'}），` +
+        '实例会接到面板访问不到的网络。请改成面板所在的网络名，或清空它让面板自动探测',
+    );
+  }
+  const shared = new Set(nets.filter((n) => n !== 'bridge'));
+  if (!shared.size) return;
+  const stray: string[] = [];
+  const pending: string[] = [];
+  for (const inst of instances) {
+    try {
+      const info: any = await docker.getContainer(inst.containerName).inspect();
+      const own = Object.keys(info.NetworkSettings?.Networks || {});
+      if (isolatedNet && !own.includes(INSTANCE_NETWORK)) pending.push(`「${inst.name}」`);
+      if (!info.State?.Running) continue;
+      if (!own.some((n) => shared.has(n))) stray.push(`「${inst.name}」(${own.join('/') || '无网络'})`);
+    } catch {
+      /* 容器不存在 */
+    }
+  }
+  if (pending.length) {
+    appendPanelLog(
+      'INFO',
+      `实例${pending.join('、')} 还在面板所在的共享网络上，下次重启 / 升级时会自动迁到专用网络 ${INSTANCE_NETWORK}（数据与设备标识不变）；想立即隔离可在管理页点「重启」`,
+    );
+  }
+  if (stray.length) {
+    appendPanelLog(
+      'WARN',
+      `实例${stray.join('、')} 与面板（${[...shared].join(', ')}）不在同一 Docker 网络，面板连不到它们，桌面会打不开。` +
+        '在面板里点这些实例的「重启」即可重建到面板网络（数据保留）',
+    );
+  }
 }
 
 // 摄像头直通：把宿主的 v4l2 视频设备映射进实例容器

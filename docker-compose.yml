@@ -24,6 +24,9 @@ services:
       # 实例资源相关（见 .env.example）：GPU 硬件编码默认关闭（避免 WSL2/虚拟 GPU 下 Xvnc 内存暴涨）；
       # 可选给每个实例设内存上限（GiB），0=不限制；watchdog 双阈值（soft 柔和自愈 / hard 强制重启）+ 巡检间隔。
       - WOC_ENABLE_GPU=${WOC_ENABLE_GPU:-}
+      # 实例接入的 Docker 网络：默认自动建一个实例专用网络（woc-instances）并把面板接上，与同网其它服务隔离；一般不用填
+      - WOC_DOCKER_NETWORK=${WOC_DOCKER_NETWORK:-}
+      - WOC_INSTANCE_NETWORK=${WOC_INSTANCE_NETWORK:-}
       - WOC_INSTANCE_MEM_GB=${WOC_INSTANCE_MEM_GB:-}
       - WOC_INSTANCE_MEM_SOFT_MB=${WOC_INSTANCE_MEM_SOFT_MB:-1500}
       - WOC_INSTANCE_MEM_HARD_MB=${WOC_INSTANCE_MEM_HARD_MB:-2500}
@@ -45,6 +48,8 @@ services:
       # DNS-rebinding 防护：套 HTTPS 反代部署时把对外域名加进 .env（详见 .env.example）。
       # 默认仅放行 loopback + RFC1918 私网，直连 NAS / 局域网无需改动。
       - PANEL_ALLOWED_HOSTS=${PANEL_ALLOWED_HOSTS:-}
+      # 显式可信反代 IP/网段（逗号分隔）；默认空 = 登录限速绝不采信 X-Forwarded-For
+      - WOC_TRUSTED_PROXIES=${WOC_TRUSTED_PROXIES:-}
 
     volumes:
       # 面板账号数据（用户、实例元信息、密码哈希）

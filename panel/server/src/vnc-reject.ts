@@ -1,6 +1,6 @@
 // Bounded, fixed-reason logging. Never log raw URLs, cookies or header values.
 export type VncRejectReason = 'HOST_NOT_ALLOWED' | 'INVALID_URL' | 'COOKIE_MISSING' |
-  'SESSION_INVALID' | 'USER_MISSING' | 'USER_DISABLED' | 'ACCESS_DENIED' | 'SUPERSEDED';
+  'SESSION_INVALID' | 'USER_MISSING' | 'USER_DISABLED' | 'ACCESS_DENIED' | 'SUPERSEDED' | 'INSTANCE_NETWORK';
 
 export function createVncRejectLimiter(maxEntries = 200, intervalMs = 60_000) {
   const seen = new Map<string, number>();

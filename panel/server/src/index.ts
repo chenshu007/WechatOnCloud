@@ -7,6 +7,7 @@ import httpProxy from 'http-proxy';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 import {
@@ -42,6 +43,9 @@ import {
   waitForDocker,
   recoverInterruptedRestores,
   ensureNetwork,
+  checkInstanceNetworks,
+  watchInstanceNetwork,
+  isFromInstanceNetwork,
   ensureRunning,
   runInstance,
   stopInstance,
@@ -135,6 +139,14 @@ cleanSpoolDir(); // 上次异常退出时没收完 / 没处理完的上传暂存
 
 const app = Fastify({ logger: true, trustProxy: true });
 
+// 实例从不需要访问面板：来自实例专用网络的请求一律拒绝（移植上游 5ba0d20）
+app.addHook('onRequest', async (req, reply) => {
+  if (isFromInstanceNetwork(req.socket.remoteAddress)) {
+    reply.header('connection', 'close').code(403).send({ error: 'forbidden' });
+    return reply;
+  }
+});
+
 // DNS-rebinding gate: reject requests whose Host header is neither a loopback /
 // RFC1918 LAN address nor in PANEL_ALLOWED_HOSTS. Runs before every route so
 // /api/*, /desktop/* and static-file responses are all covered.
@@ -206,13 +218,45 @@ function requireAdmin(req: FastifyRequest, reply: FastifyReply): User | null {
 // Compose 健康检查不依赖用户会话，仅暴露构建身份与存活状态。
 app.get('/api/health', async () => ({ ok: true, version: CURRENT_VERSION, revision: BUILD_REVISION || null }));
 
+// 显式可信反代白名单（WOC_TRUSTED_PROXIES，逗号/空白分隔 IP 或 CIDR，适配上游 a673dbc）：
+// 默认留空 = 绝不采信 X-Forwarded-For / CF 头（保持 NAS 零信任基线，防局域网与本机伪造绕过限速）；
+// 仅当管理员显式配置了可信反代且 socket 对端命中白名单时，才取 X-Forwarded-For 最右一跳合法 IP。
+const trustedProxyList = (() => {
+  const raw = (process.env.WOC_TRUSTED_PROXIES || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  if (!raw.length) return null;
+  const list = new BlockList();
+  for (const entry of raw) {
+    const [addr, bits] = entry.split('/');
+    const type = isIP(addr) === 6 ? 'ipv6' : isIP(addr) === 4 ? 'ipv4' : null;
+    if (!type) continue;
+    try {
+      if (bits === undefined) list.addAddress(addr, type);
+      else list.addSubnet(addr, Number(bits), type);
+    } catch {
+      /* 忽略配置错误项 */
+    }
+  }
+  return list;
+})();
+
+function loginClientIp(req: FastifyRequest): string {
+  const peer = (req.raw.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  if (!trustedProxyList) return req.raw.socket.remoteAddress || 'unknown';
+  const type = isIP(peer) === 6 ? 'ipv6' : isIP(peer) === 4 ? 'ipv4' : null;
+  if (!type || !trustedProxyList.check(peer, type)) return peer;
+  const xff = req.headers['x-forwarded-for'];
+  const hops = (Array.isArray(xff) ? xff.join(',') : xff || '').split(',').map((s) => s.trim().replace(/^::ffff:/, '')).filter(Boolean);
+  const nearest = hops[hops.length - 1];
+  return nearest && isIP(nearest) > 0 ? nearest : peer;
+}
+
 const loginRateLimiter = createLoginRateLimiter();
 app.post('/api/auth/login', async (req, reply) => {
   const { username, password } = (req.body as any) ?? {};
   if (typeof username !== 'string' || username.length > 256 || typeof password !== 'string' || password.length > 4096) {
     return reply.code(400).send({ error: '登录参数不合法' });
   }
-  const ip = req.raw.socket.remoteAddress || 'unknown'; // never req.ip / XFF / CF headers
+  const ip = loginClientIp(req);
   const retryAfter = loginRateLimiter.check(ip, username);
   if (retryAfter) return reply.header('Retry-After', String(retryAfter)).code(429).send({ error: '登录失败次数过多，请稍后重试' });
   // Verification and counter update are synchronous: concurrent requests cannot
@@ -1702,6 +1746,10 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
     }
     socket.destroy();
   };
+  if (isFromInstanceNetwork(req.socket.remoteAddress)) {
+    reject('INSTANCE_NETWORK');
+    return;
+  }
   // DNS-rebinding gate for WebSocket upgrades (Fastify's onRequest hook does
   // not run on raw upgrades). KasmVNC proxying goes through this path.
   if (!isRequestHostAllowed(req.headers.host, req.headers['x-forwarded-host'], ALLOWED_HOSTS)) {
@@ -1781,6 +1829,9 @@ for (const pub of listInstances()) {
     app.log.warn(`[instance] 启动实例 ${pub.id} 失败: ${e?.message || e}`);
   }
 }
+// 启动网络体检 + 定时复查实例专用网络（移植上游 2cb3f1e + 5ba0d20）
+void checkInstanceNetworks(listInstances().map((p) => findInstance(p.id)!).filter(Boolean)).catch(() => {});
+watchInstanceNetwork();
 
 // Watchdog：KasmVNC/Xvnc 长跑会泄漏（实测 24h 可达 ~9 GiB），小内存机器会被拖垮。
 // 两档阈值，按"是否有人在用"决定时机：

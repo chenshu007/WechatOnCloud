@@ -327,6 +327,72 @@ def detect_img_ext(data: bytes) -> str:
     return ".bin"
 
 
+def detect_emoticon_format(data: bytes) -> str:
+    """Detect decoded WeChat sticker container format: png, jpg, gif, webp, wxgf, or ''."""
+    if not data or len(data) < 4:
+        return ""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"wxgf"):
+        return "wxgf"
+    return ""
+
+
+def decrypt_emoticon_bytes(data: bytes, aes_key_hex: str | None, verify_magic: bool = True) -> bytes | None:
+    """
+    Decrypt WeChat 4.x local emoticon files (business/emoticon/* and cache/YYYY-MM/Emoticon/*).
+    WeChat 4.1 encrypts local emoticon files using AES-128-CBC (IV = Key) with PKCS7 padding.
+    Returns plaintext sticker bytes (png/jpg/gif/webp/wxgf), or None if decryption fails.
+    """
+    if not data or len(data) < 12:
+        return None
+    if verify_magic and detect_emoticon_format(data):
+        return data
+    if not aes_key_hex or AES is None or len(data) < 16 or (len(data) % 16) != 0:
+        return None
+    khex = aes_key_hex.strip()
+    if khex.startswith("hex:"):
+        khex = khex[4:]
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", khex):
+        return None
+    try:
+        key_bytes = bytes.fromhex(khex)
+        plain = AES.new(key_bytes, AES.MODE_CBC, iv=key_bytes).decrypt(data)
+    except Exception:
+        return None
+    pad_len = plain[-1]
+    if 1 <= pad_len <= 16 and plain.endswith(bytes([pad_len]) * pad_len):
+        plain = plain[:-pad_len]
+    if verify_magic and not detect_emoticon_format(plain):
+        return None
+    return plain
+
+
+def split_wxgf_hevc_streams(data: bytes) -> list[bytes]:
+    """
+    Extract Annex-B HEVC stream(s) from a WeChat WXGF container by locating VPS NAL start codes
+    (00 00 00 01 40 01). Single-stream WXGF returns [color_stream]; dual-stream WXGF returns
+    [alpha_mask_stream, color_stream].
+    """
+    if not data or not data.startswith(b"wxgf"):
+        return []
+    starts = [m.start() for m in re.finditer(b"\x00\x00\x00\x01\x40\x01", data)]
+    if not starts:
+        return []
+    streams: list[bytes] = []
+    for idx, st in enumerate(starts):
+        en = starts[idx + 1] if idx + 1 < len(starts) else len(data)
+        if en > st:
+            streams.append(data[st:en])
+    return streams
+
+
 def decrypt_dat_bytes(data: bytes, aes_key_str: str | None, xor_key: int | None) -> bytes | None:
     if len(data) < 16:
         return None
@@ -586,6 +652,85 @@ def parse_emoji(xml_str: str) -> dict[str, Any]:
     clean_desc = decode_emoji_desc(raw_desc)
     content = f"[表情] {clean_desc}" if clean_desc else "[表情]"
     return {"type": "emoji", "content": content, "emoji_md5": md5}
+
+
+def parse_emoji_meta(xml_str: str) -> dict[str, str]:
+    """
+    Extract lightweight sticker lookup metadata (md5, product_id, cdn/encrypt/thumb URLs, aes_key)
+    from a WeChat type=47 XML payload for sidecar emoji_meta.json (never placed into messages.jsonl).
+    """
+    root = parse_xml_safe(xml_str)
+    attrs: dict[str, str] = {}
+    if root is not None:
+        em = root if root.tag == "emoji" else root.find(".//emoji")
+        if em is not None:
+            attrs = dict(em.attrib)
+    else:
+        for key in ("md5", "productid", "cdnurl", "encrypturl", "aeskey", "thumburl"):
+            m = re.search(rf'\b{key}\s*=\s*"([^"]*)"', xml_str or "")
+            if m:
+                attrs[key] = m.group(1)
+
+    md5 = attrs.get("md5", "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", md5):
+        return {}
+    out: dict[str, str] = {"md5": md5}
+    prod = attrs.get("productid", "").strip()
+    if prod:
+        out["product_id"] = prod
+    for src_key, dst_key in (
+        ("cdnurl", "cdn_url"),
+        ("encrypturl", "encrypt_url"),
+        ("thumburl", "thumb_url"),
+    ):
+        u = attrs.get(src_key, "").strip()
+        if u.lower().startswith(("http://", "https://")):
+            out[dst_key] = u
+    ak = attrs.get("aeskey", "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{32}", ak):
+        out["aes_key"] = ak
+    return out
+
+
+def load_emoticon_captions(emoticon_db_path: str) -> dict[str, str]:
+    """
+    Load human-readable sticker captions (md5 -> clean caption) from decrypted emoticon.db
+    (kStoreEmoticonCaptionsTable + kNonStoreEmoticonTable) to enrich emojis missing XML desc.
+    """
+    captions: dict[str, str] = {}
+    if not emoticon_db_path or not os.path.isfile(emoticon_db_path):
+        return captions
+    conn = connect_sqlite_utf8(emoticon_db_path)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "kStoreEmoticonCaptionsTable" in tables:
+            lang_prio = {"zh_cn": 0, "zh_tw": 1, "zh_hk": 2, "zh": 3, "default": 4, "en": 5}
+            best: dict[str, tuple[int, str]] = {}
+            for md5_val, lang_val, cap_val in conn.execute(
+                "SELECT md5_, language_, caption_ FROM kStoreEmoticonCaptionsTable"
+            ):
+                md5l = (md5_val or "").strip().lower()
+                clean = decode_emoji_desc(cap_val)
+                if not re.fullmatch(r"[0-9a-f]{32}", md5l) or not clean:
+                    continue
+                prio = lang_prio.get((lang_val or "").strip().lower(), 10)
+                if md5l not in best or prio < best[md5l][0]:
+                    best[md5l] = (prio, clean)
+            for md5l, (_, clean) in best.items():
+                captions[md5l] = clean
+        if "kNonStoreEmoticonTable" in tables:
+            for md5_val, cap_val in conn.execute("SELECT md5, caption FROM kNonStoreEmoticonTable"):
+                md5l = (md5_val or "").strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{32}", md5l) or md5l in captions:
+                    continue
+                clean = decode_emoji_desc(cap_val)
+                if clean:
+                    captions[md5l] = clean
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return captions
 
 
 def parse_system_message(raw_text: str | None) -> str:
@@ -1509,6 +1654,7 @@ def export_single_contact(
     stt: GeminiSTT | None = None,
     dat_aes: str | None = None,
     dat_xor: int | None = None,
+    emoticon_captions: dict[str, str] | None = None,
     incremental: bool = False,
     since: str | None = None,
     until: str | None = None,
@@ -1518,6 +1664,7 @@ def export_single_contact(
     video_hardlink_idx = video_hardlink_idx or {}
     voice_by_svrid = voice_by_svrid or {}
     voice_by_chat_local = voice_by_chat_local or {}
+    emoticon_captions = emoticon_captions or {}
     since_ts = parse_date_ts(since, end_of_day=False)
     until_ts = parse_date_ts(until, end_of_day=True)
 
@@ -1602,6 +1749,7 @@ def export_single_contact(
 
     img_stats = {"original": 0, "thumbnail": 0, "not_downloaded": 0, "decrypt_failed": 0}
     vid_stats = {"original": 0, "thumbnail_only": 0, "not_downloaded": 0}
+    emoji_meta_map: dict[str, dict[str, str]] = {}
     out_records: list[dict[str, Any]] = []
     img_seq = inc_state["last_img_seq"] if use_inc else 0
     vid_seq = inc_state.get("last_vid_seq", 0) if use_inc else 0
@@ -1756,7 +1904,18 @@ def export_single_contact(
                 rec["video_status"] = "not_downloaded"
                 vid_stats["not_downloaded"] += 1
         elif base_type == 47:
-            rec.update(parse_emoji(text))
+            ep = parse_emoji(text)
+            emd5 = ep.get("emoji_md5", "")
+            if ep.get("content") == "[表情]" and emd5 and emd5 in emoticon_captions:
+                ep["content"] = f"[表情] {emoticon_captions[emd5]}"
+            rec.update(ep)
+            emeta = parse_emoji_meta(text)
+            if emeta and emeta.get("md5"):
+                md5_k = emeta["md5"]
+                entry = emoji_meta_map.setdefault(md5_k, {})
+                for fk in ("product_id", "cdn_url", "encrypt_url", "aes_key", "thumb_url"):
+                    if emeta.get(fk) and not entry.get(fk):
+                        entry[fk] = emeta[fk]
         elif base_type == 49:
             rec.update(parse_appmsg(text, sub_type))
         elif base_type == 10000:
@@ -1794,6 +1953,28 @@ def export_single_contact(
         total_msg_count = len(out_records)
         total_img_stats = img_stats
         total_vid_stats = vid_stats
+
+    # Persist lightweight sidecar emoji_meta.json (CDN/product_id metadata for get_emoji fallback)
+    emoji_meta_path = os.path.join(bundle_dir, "emoji_meta.json")
+    merged_emoji_meta: dict[str, dict[str, str]] = {}
+    if use_inc and os.path.isfile(emoji_meta_path):
+        try:
+            with open(emoji_meta_path, "r", encoding="utf-8") as ef:
+                existing_em = json.load(ef)
+            if isinstance(existing_em, dict):
+                merged_emoji_meta.update(existing_em)
+        except Exception:
+            pass
+    for md5_k, entry in emoji_meta_map.items():
+        if entry:
+            cur_entry = merged_emoji_meta.setdefault(md5_k, {})
+            for fk, fv in entry.items():
+                if fv:
+                    cur_entry[fk] = fv
+    if merged_emoji_meta:
+        with open(emoji_meta_path, "w", encoding="utf-8") as ef:
+            json.dump(_sanitize_for_json(merged_emoji_meta), ef, ensure_ascii=False, indent=2)
+        apply_perms(emoji_meta_path, is_dir=False)
 
     # Strict post-export check: physical single-line JSON count in messages.jsonl must match manifest message_count
     verified_count = verify_jsonl_integrity(jsonl_path, expected_count=total_msg_count)
@@ -1948,6 +2129,16 @@ def main() -> None:
         hardlink_idx = build_hardlink_index(hardlink_db, attach_root)
         video_hardlink_idx = build_video_hardlink_index(hardlink_db, video_root)
 
+        emoticon_captions: dict[str, str] = {}
+        if "emoticon/emoticon.db" in keys.get("db_keys", {}):
+            try:
+                emo_db = decrypt_db_snapshot(
+                    db_root, "emoticon/emoticon.db", keys["db_keys"]["emoticon/emoticon.db"], work_dir
+                )
+                emoticon_captions = load_emoticon_captions(emo_db)
+            except Exception as e:
+                print(f"[!] Warning: could not load emoticon.db captions: {e}", file=sys.stderr)
+
         media_rels = sorted(r for r in keys["db_keys"] if re.match(r"^message/media_\d+\.db$", r))
         voice_by_svrid: dict[int, bytes] = {}
         voice_by_chat_local: dict[tuple[str, int], bytes] = {}
@@ -2011,6 +2202,7 @@ def main() -> None:
                 stt=stt,
                 dat_aes=dat_aes,
                 dat_xor=dat_xor,
+                emoticon_captions=emoticon_captions,
                 incremental=args.incremental,
                 since=args.since,
                 until=args.until,

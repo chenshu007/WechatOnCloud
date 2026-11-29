@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 woc-chat-mcp: Read-only Streamable HTTP MCP Server for NAS WOC WeChat 4.1.x chat analysis.
-Exposes 6 tools:
+Exposes 7 tools:
   - list_contacts
   - sync_contact
   - read_messages
   - search_messages
   - get_image
   - get_video
+  - get_emoji
 """
 import base64
 import datetime
@@ -20,6 +21,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -773,6 +777,721 @@ def get_video(
         "Re-export with sync_contact(incremental=False) if exported before video support, "
         "or play the video in WeChat first.",
     }
+
+
+_SAFE_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_ALLOWED_EMOJI_CDN_SUFFIXES = (".tc.qq.com", ".qpic.cn", ".qlogo.cn", ".weixin.qq.com")
+_MAX_CDN_EMOJI_BYTES = 15 * 1024 * 1024
+_EMOTICON_DB_CACHE_LOCK = threading.Lock()
+_EMOTICON_DB_CACHE: dict[str, Any] = {"sig": None, "store_files": {}, "non_store": {}, "captions": {}}
+
+
+def _get_wechat_root() -> str:
+    override = os.environ.get("WOC_WECHAT_ROOT", "").strip()
+    if override:
+        return override
+    if not os.path.isfile(KEYS_FILE):
+        return ""
+    try:
+        with open(KEYS_FILE, "r", encoding="utf-8") as f:
+            keys = json.load(f)
+        wxid_dir_name = keys.get("wxid", "")
+        if wxid_dir_name:
+            return f"/config/xwechat_files/{wxid_dir_name}"
+    except Exception:
+        return ""
+    return ""
+
+
+def _get_emoticon_aes_key() -> str:
+    override = os.environ.get("WOC_EMOTICON_AES_KEY", "").strip()
+    if override:
+        return override
+    if not os.path.isfile(KEYS_FILE):
+        return ""
+    try:
+        with open(KEYS_FILE, "r", encoding="utf-8") as f:
+            keys = json.load(f)
+        return str(keys.get("emoticon_aes_key") or "").strip()
+    except Exception:
+        return ""
+
+
+def _load_emoticon_db_index(wechat_root: str) -> dict[str, Any]:
+    """
+    Lazily decrypt emoticon.db (cached by db+wal mtime/size) to resolve:
+      - store_files: md5 -> {package_id, emoticon_offset, emoticon_size, thumb_offset, thumb_size}
+      - non_store: md5 -> {cdn_url, encrypt_url, aes_key, thumb_url, product_id}
+      - captions: md5 -> clean caption
+    """
+    empty = {"store_files": {}, "non_store": {}, "captions": {}}
+    if not wechat_root or not os.path.isfile(KEYS_FILE):
+        return empty
+    db_root = os.path.join(wechat_root, "db_storage")
+    db_file = os.path.join(db_root, "emoticon", "emoticon.db")
+    if not os.path.isfile(db_file):
+        return empty
+
+    def _stat_sig(p: str) -> tuple[int, int]:
+        try:
+            st = os.stat(p)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    sig = (db_file, _stat_sig(db_file), _stat_sig(db_file + "-wal"))
+    with _EMOTICON_DB_CACHE_LOCK:
+        if _EMOTICON_DB_CACHE["sig"] == sig:
+            return {
+                "store_files": _EMOTICON_DB_CACHE["store_files"],
+                "non_store": _EMOTICON_DB_CACHE["non_store"],
+                "captions": _EMOTICON_DB_CACHE["captions"],
+            }
+
+    try:
+        with open(KEYS_FILE, "r", encoding="utf-8") as f:
+            keys = json.load(f)
+        emo_key = keys.get("db_keys", {}).get("emoticon/emoticon.db")
+        if not emo_key:
+            return empty
+    except Exception:
+        return empty
+
+    store_files: dict[str, dict[str, Any]] = {}
+    non_store: dict[str, dict[str, str]] = {}
+    captions: dict[str, str] = {}
+    work_dir = tempfile.mkdtemp(prefix="woc_mcp_emo_")
+    try:
+        dec_db = ec.decrypt_db_snapshot(db_root, "emoticon/emoticon.db", emo_key, work_dir)
+        captions = ec.load_emoticon_captions(dec_db)
+        conn = ec.connect_sqlite_utf8(dec_db)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "kStoreEmoticonFilesTable" in tables:
+                for pkg_id, md5_val, eoff, esz, toff, tsz in conn.execute(
+                    "SELECT package_id_, md5_, emoticon_offset_, emoticon_size_, thumb_offset_, thumb_size_ "
+                    "FROM kStoreEmoticonFilesTable"
+                ):
+                    md5l = (md5_val or "").strip().lower()
+                    if _SAFE_MD5_RE.match(md5l) and pkg_id:
+                        store_files[md5l] = {
+                            "package_id": str(pkg_id),
+                            "emoticon_offset": int(eoff or 0),
+                            "emoticon_size": int(esz or 0),
+                            "thumb_offset": int(toff or 0),
+                            "thumb_size": int(tsz or 0),
+                        }
+            if "kNonStoreEmoticonTable" in tables:
+                for md5_val, prod, akey, turl, curl, eurl in conn.execute(
+                    "SELECT md5, product_id, aes_key, thumb_url, cdn_url, encrypt_url FROM kNonStoreEmoticonTable"
+                ):
+                    md5l = (md5_val or "").strip().lower()
+                    if not _SAFE_MD5_RE.match(md5l):
+                        continue
+                    entry: dict[str, str] = {}
+                    if prod:
+                        entry["product_id"] = str(prod).strip()
+                    if akey and _SAFE_MD5_RE.match(str(akey).strip()):
+                        entry["aes_key"] = str(akey).strip().lower()
+                    if turl and str(turl).strip().lower().startswith(("http://", "https://")):
+                        entry["thumb_url"] = str(turl).strip()
+                    if curl and str(curl).strip().lower().startswith(("http://", "https://")):
+                        entry["cdn_url"] = str(curl).strip()
+                    if eurl and str(eurl).strip().lower().startswith(("http://", "https://")):
+                        entry["encrypt_url"] = str(eurl).strip()
+                    if entry:
+                        non_store[md5l] = entry
+        finally:
+            conn.close()
+    except Exception:
+        return empty
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    with _EMOTICON_DB_CACHE_LOCK:
+        _EMOTICON_DB_CACHE["sig"] = sig
+        _EMOTICON_DB_CACHE["store_files"] = store_files
+        _EMOTICON_DB_CACHE["non_store"] = non_store
+        _EMOTICON_DB_CACHE["captions"] = captions
+    return {"store_files": store_files, "non_store": non_store, "captions": captions}
+
+
+def _resolve_live_emoticon_candidates(
+    wechat_root: str,
+    emo_md5: str,
+    emo_ym: str = "",
+    emoticon_aes_key: str = "",
+    store_entry: dict[str, Any] | None = None,
+) -> list[tuple[bytes, str, str]]:
+    """
+    Locate and decrypt local WeChat 4.1 sticker asset candidates in priority order:
+      1. cache/<YYYY-MM>/Emoticon/<md5[:2]>/<md5>  (full asset seen in chat)
+      2. business/emoticon/Persist/<md5[:2]>/<md5>  (saved/favorite full asset)
+      3. business/emoticon/PersistStore/<pkg_md5[:2]>/<pkg_md5> slice  (store pack full asset)
+      4. business/emoticon/Thumb/<md5[:2]>/<md5>.thumb  (static PNG/JPG thumbnail)
+      5. business/emoticon/ThumbStore/<pkg_md5[:2]>/<pkg_md5> slice  (store pack PNG thumbnail)
+    Returns list of (plain_bytes, fmt, source_label) with strict realpath containment.
+    """
+    md5l = (emo_md5 or "").strip().lower()
+    if not wechat_root or not os.path.isdir(wechat_root) or not _SAFE_MD5_RE.match(md5l):
+        return []
+
+    root_real = os.path.realpath(wechat_root)
+    prefix = md5l[:2]
+    out: list[tuple[bytes, str, str]] = []
+
+    def _try_file(path_cand: str, label: str) -> None:
+        rp = os.path.realpath(path_cand)
+        if not (rp.startswith(root_real + os.sep) and os.path.isfile(rp)):
+            return
+        try:
+            with open(rp, "rb") as fp:
+                raw = fp.read()
+        except OSError:
+            return
+        plain = ec.decrypt_emoticon_bytes(raw, emoticon_aes_key)
+        if plain:
+            fmt = ec.detect_emoticon_format(plain)
+            if fmt:
+                out.append((plain, fmt, label))
+
+    # 1. cache/<YYYY-MM>/Emoticon/<prefix>/<md5>
+    cache_root = os.path.realpath(os.path.join(root_real, "cache"))
+    if cache_root.startswith(root_real + os.sep) and os.path.isdir(cache_root):
+        ym_order: list[str] = []
+        ym_clean = (emo_ym or "").strip()
+        if ym_clean and _SAFE_YM_RE.match(ym_clean):
+            ym_order.append(ym_clean)
+        try:
+            for sub in sorted(os.listdir(cache_root), reverse=True):
+                if _SAFE_YM_RE.match(sub) and sub not in ym_order:
+                    ym_order.append(sub)
+        except OSError:
+            pass
+        for ym in ym_order:
+            cand = os.path.join(cache_root, ym, "Emoticon", prefix, md5l)
+            prev_len = len(out)
+            _try_file(cand, "cache")
+            if len(out) > prev_len:
+                break
+
+    # 2. business/emoticon/Persist/<prefix>/<md5>
+    emo_base = os.path.join(root_real, "business", "emoticon")
+    if not out:
+        _try_file(os.path.join(emo_base, "Persist", prefix, md5l), "persist")
+
+    # 3. business/emoticon/PersistStore/<pkg_md5[:2]>/<pkg_md5> slice
+    def _try_store(sub_dir: str, off: int, sz: int, label: str) -> None:
+        if not store_entry or not store_entry.get("package_id") or sz <= 0 or off < 0:
+            return
+        pkg_md5 = hashlib.md5(str(store_entry["package_id"]).encode("utf-8")).hexdigest()
+        cand = os.path.realpath(os.path.join(emo_base, sub_dir, pkg_md5[:2], pkg_md5))
+        if not (cand.startswith(root_real + os.sep) and os.path.isfile(cand)):
+            return
+        try:
+            with open(cand, "rb") as fp:
+                raw = fp.read()
+        except OSError:
+            return
+        plain = ec.decrypt_emoticon_bytes(raw, emoticon_aes_key, verify_magic=False)
+        if not plain or off + sz > len(plain):
+            return
+        sliced = plain[off : off + sz]
+        fmt = ec.detect_emoticon_format(sliced)
+        if fmt:
+            out.append((sliced, fmt, label))
+
+    if not out and store_entry:
+        _try_store(
+            "PersistStore",
+            int(store_entry.get("emoticon_offset", 0)),
+            int(store_entry.get("emoticon_size", 0)),
+            "persist_store",
+        )
+
+    # 4. business/emoticon/Thumb/<prefix>/<md5>.thumb (always keep as static fallback!)
+    _try_file(os.path.join(emo_base, "Thumb", prefix, f"{md5l}.thumb"), "thumb")
+
+    # 5. business/emoticon/ThumbStore/<pkg_md5[:2]>/<pkg_md5> slice
+    if store_entry:
+        _try_store(
+            "ThumbStore",
+            int(store_entry.get("thumb_offset", 0)),
+            int(store_entry.get("thumb_size", 0)),
+            "thumb_store",
+        )
+
+    return out
+
+
+def _is_allowed_wechat_cdn_url(url: str) -> bool:
+    """Strict SSRF guard: only allow official Tencent/WeChat emoticon CDN hosts."""
+    s = (url or "").strip()
+    if not s:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host.endswith(suf) for suf in _ALLOWED_EMOJI_CDN_SUFFIXES)
+
+
+class _SafeWeChatRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_wechat_cdn_url(newurl):
+            raise urllib.error.URLError(f"Blocked redirect to non-WeChat host: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_emoticon_from_cdn(meta: dict[str, str]) -> tuple[bytes | None, str, str]:
+    """
+    Optional fallback for stickers not yet cached locally on disk.
+    Tries cdn_url (plaintext), then encrypt_url (AES-128-CBC with xml/db aes_key), then thumb_url.
+    """
+    if not meta:
+        return None, "", ""
+    opener = urllib.request.build_opener(_SafeWeChatRedirectHandler())
+    aes_key = (meta.get("aes_key") or "").strip().lower()
+
+    attempts = [
+        ("cdn", meta.get("cdn_url", ""), False),
+        ("cdn_encrypt", meta.get("encrypt_url", ""), True),
+        ("cdn_thumb", meta.get("thumb_url", ""), False),
+    ]
+    for label, url, is_enc in attempts:
+        if not _is_allowed_wechat_cdn_url(url):
+            continue
+        if is_enc and not _SAFE_MD5_RE.match(aes_key):
+            continue
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "MicroMessenger Client"})
+            with opener.open(req, timeout=10) as resp:
+                body = resp.read(_MAX_CDN_EMOJI_BYTES + 1)
+            if not body or len(body) > _MAX_CDN_EMOJI_BYTES:
+                continue
+            plain = ec.decrypt_emoticon_bytes(body, aes_key) if is_enc else body
+            if not plain:
+                continue
+            fmt = ec.detect_emoticon_format(plain)
+            if fmt:
+                return plain, fmt, label
+        except Exception:
+            continue
+    return None, "", ""
+
+
+def _compute_emoji_frame_indices(total_frames: int, requested: int | None) -> list[int]:
+    total = max(1, int(total_frames or 1))
+    if requested is not None:
+        target = max(1, min(int(requested), 6, total))
+    else:
+        target = 1 if total <= 1 else min(3, total)
+    if target <= 1 or total <= 1:
+        return [0]
+    raw = [round(i * (total - 1) / (target - 1)) for i in range(target)]
+    dedup: list[int] = []
+    for idx in raw:
+        idx = max(0, min(total - 1, idx))
+        if idx not in dedup:
+            dedup.append(idx)
+    return dedup
+
+
+def _probe_media_stream(path: str, input_fmt: str = "") -> dict[str, Any]:
+    info: dict[str, Any] = {"width": None, "height": None, "total_frames": 1}
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0"]
+    if input_fmt:
+        cmd.extend(["-f", input_fmt])
+    cmd.extend(
+        [
+            "-show_entries",
+            "stream=width,height,nb_read_frames,nb_frames",
+            "-count_frames",
+            "-of",
+            "json",
+            path,
+        ]
+    )
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=15)
+        data = json.loads(out)
+        streams = data.get("streams") or []
+        if streams:
+            st = streams[0]
+            if st.get("width"):
+                info["width"] = int(st["width"])
+            if st.get("height"):
+                info["height"] = int(st["height"])
+            for fk in ("nb_read_frames", "nb_frames"):
+                v = st.get(fk)
+                if v and str(v).isdigit() and int(v) > 0:
+                    info["total_frames"] = int(v)
+                    break
+    except Exception:
+        pass
+    return info
+
+
+def _render_emoticon_frames(
+    raw_bytes: bytes,
+    fmt: str,
+    frames: int | None = None,
+    max_width: int = 512,
+) -> tuple[list[tuple[bytes, str]], dict[str, Any]]:
+    """
+    Decode a decrypted sticker (png/jpg/webp/gif/wxgf) into one or more MCP-ready
+    (image_bytes, mime_type) pairs plus rendering metadata.
+    """
+    mw = max(64, min(int(max_width), 1024))
+    mime_map = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+
+    # Fast path for static PNG / JPG / WEBP
+    if fmt in ("png", "jpg", "webp"):
+        with tempfile.TemporaryDirectory(prefix="woc_emo_static_") as tmp:
+            src = os.path.join(tmp, f"in.{fmt}")
+            with open(src, "wb") as fp:
+                fp.write(raw_bytes)
+            probe = _probe_media_stream(src)
+            w, h = probe["width"], probe["height"]
+            if w and w > mw:
+                out_ext = "jpg" if fmt == "jpg" else "png"
+                out_p = os.path.join(tmp, f"out.{out_ext}")
+                cmd = [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    src,
+                    "-vf",
+                    f"scale='min({mw},iw)':-2",
+                    "-frames:v",
+                    "1",
+                    out_p,
+                ]
+                r = subprocess.run(cmd, capture_output=True, timeout=15)
+                if r.returncode == 0 and os.path.isfile(out_p) and os.path.getsize(out_p) > 0:
+                    with open(out_p, "rb") as of:
+                        scaled = of.read()
+                    return [(scaled, mime_map[out_ext])], {
+                        "width": w,
+                        "height": h,
+                        "is_animated": False,
+                        "total_frames": 1,
+                        "frame_indices": [0],
+                    }
+            return [(raw_bytes, mime_map[fmt])], {
+                "width": w,
+                "height": h,
+                "is_animated": False,
+                "total_frames": 1,
+                "frame_indices": [0],
+            }
+
+    # Animated / HEVC stickers: GIF and WXGF
+    with tempfile.TemporaryDirectory(prefix="woc_emo_dec_") as tmp:
+        alpha_p: str | None = None
+        input_fmt = ""
+        if fmt == "gif":
+            color_p = os.path.join(tmp, "in.gif")
+            with open(color_p, "wb") as fp:
+                fp.write(raw_bytes)
+        elif fmt == "wxgf":
+            streams = ec.split_wxgf_hevc_streams(raw_bytes)
+            if not streams:
+                return [], {}
+            input_fmt = "hevc"
+            color_p = os.path.join(tmp, "color.hevc")
+            with open(color_p, "wb") as fp:
+                fp.write(streams[-1])
+            if len(streams) >= 2:
+                alpha_p = os.path.join(tmp, "alpha.hevc")
+                with open(alpha_p, "wb") as fp:
+                    fp.write(streams[0])
+        else:
+            return [], {}
+
+        probe = _probe_media_stream(color_p, input_fmt=input_fmt)
+        total_frames = max(1, int(probe.get("total_frames") or 1))
+        indices = _compute_emoji_frame_indices(total_frames, frames)
+        select_expr = "+".join(f"eq(n\\,{idx})" for idx in indices)
+        scale_expr = f"scale='min({mw},iw)':-2"
+
+        def _collect_pngs(prefix_name: str) -> list[tuple[bytes, str]]:
+            outs = sorted(f for f in os.listdir(tmp) if f.startswith(prefix_name) and f.endswith(".png"))
+            res: list[tuple[bytes, str]] = []
+            for fn in outs:
+                fp = os.path.join(tmp, fn)
+                if os.path.getsize(fp) > 0:
+                    with open(fp, "rb") as fobj:
+                        res.append((fobj.read(), "image/png"))
+            return res
+
+        rendered: list[tuple[bytes, str]] = []
+        # 1. If dual-stream WXGF (alpha + color), try alphamerge first
+        if alpha_p is not None:
+            out_pat = os.path.join(tmp, "rgba_%02d.png")
+            fc = f"[1:v]format=rgba[c];[0:v]format=gray[a];[c][a]alphamerge,select='{select_expr}',{scale_expr}"
+            cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "hevc",
+                "-i",
+                alpha_p,
+                "-f",
+                "hevc",
+                "-i",
+                color_p,
+                "-filter_complex",
+                fc,
+                "-vsync",
+                "0",
+                out_pat,
+            ]
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=20)
+                if r.returncode == 0:
+                    rendered = _collect_pngs("rgba_")
+            except Exception:
+                rendered = []
+
+        # 2. Standard single-stream render (GIF, single-stream WXGF, or alpha fallback)
+        if not rendered:
+            out_pat = os.path.join(tmp, "frame_%02d.png")
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+            if input_fmt:
+                cmd.extend(["-f", input_fmt])
+            cmd.extend(
+                [
+                    "-i",
+                    color_p,
+                    "-vf",
+                    f"select='{select_expr}',{scale_expr}",
+                    "-vsync",
+                    "0",
+                    out_pat,
+                ]
+            )
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=20)
+                if r.returncode == 0:
+                    rendered = _collect_pngs("frame_")
+            except Exception:
+                rendered = []
+
+        # 3. Last-resort first-frame fallback if select expression returned 0 frames
+        if not rendered:
+            out_one = os.path.join(tmp, "first_01.png")
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+            if input_fmt:
+                cmd.extend(["-f", input_fmt])
+            cmd.extend(["-i", color_p, "-vf", scale_expr, "-frames:v", "1", out_one])
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=20)
+                if r.returncode == 0:
+                    rendered = _collect_pngs("first_")
+                    if rendered:
+                        indices = [0]
+            except Exception:
+                rendered = []
+
+        if not rendered:
+            return [], {}
+        return rendered, {
+            "width": probe.get("width"),
+            "height": probe.get("height"),
+            "is_animated": total_frames > 1,
+            "total_frames": total_frames,
+            "frame_indices": indices[: len(rendered)],
+        }
+
+
+@mcp.tool()
+def get_emoji(
+    contact: str = "",
+    message_id: int | None = None,
+    emoji_md5: str = "",
+    frames: int | None = None,
+    max_width: int = 512,
+    allow_cdn_fallback: bool = True,
+) -> list[TextContent | ImageContent] | dict[str, Any]:
+    """
+    Inspect a WeChat sticker/emoji (type=47) natively as MCP ImageContent blocks plus JSON metadata.
+    Decrypts WeChat 4.1's local AES-128-CBC emoticon cache (cache/*/Emoticon, business/emoticon/Persist,
+    Thumb, PersistStore, ThumbStore) on the fly and decodes WXGF (HEVC) / animated GIF stickers into
+    crisp PNG keyframes (1 frame for static, up to 3 evenly spaced frames by default for animated stickers).
+    If a sticker is not yet cached locally on disk and allow_cdn_fallback=True, falls back to official
+    Tencent CDN URLs recorded in emoji_meta.json or emoticon.db.
+    Provide either (contact + optional message_id/emoji_md5) or a bare 32-hex emoji_md5.
+    If contact is provided with neither message_id nor emoji_md5, inspects the latest emoji for that contact.
+    """
+    req_md5 = (emoji_md5 or "").strip().lower()
+    if req_md5 and not _SAFE_MD5_RE.match(req_md5):
+        return {"ok": False, "error": f"Invalid emoji_md5 '{emoji_md5}' (expected 32-char hex MD5)"}
+
+    target_msg: dict[str, Any] | None = None
+    bundle_emoji_meta: dict[str, dict[str, str]] = {}
+    contact_clean = ec.normalize_unicode_text(contact or "").strip()
+
+    if contact_clean:
+        info, err = _resolve_exported_bundle(contact_clean)
+        if err or not info:
+            return {"ok": False, "error": err}
+        bundle_real = os.path.realpath(info["bundle_dir"])
+        msg_path = os.path.join(bundle_real, "messages.jsonl")
+        if not os.path.isfile(msg_path):
+            return {"ok": False, "error": "messages.jsonl not found"}
+
+        emeta_path = os.path.join(bundle_real, "emoji_meta.json")
+        if os.path.isfile(emeta_path):
+            try:
+                with open(emeta_path, "r", encoding="utf-8") as ef:
+                    loaded_em = json.load(ef)
+                if isinstance(loaded_em, dict):
+                    bundle_emoji_meta = loaded_em
+            except Exception:
+                pass
+
+        emoji_msgs: list[dict[str, Any]] = []
+        with open(msg_path, "r", encoding="utf-8", newline="\n") as f:
+            for raw_line in f:
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                m = json.loads(line)
+                if m.get("type") == "emoji":
+                    emoji_msgs.append(m)
+                    if message_id is not None and m.get("id") == int(message_id):
+                        target_msg = m
+                    elif req_md5 and (m.get("emoji_md5") or "").strip().lower() == req_md5:
+                        target_msg = m
+
+        if target_msg is None:
+            if message_id is not None:
+                return {
+                    "ok": False,
+                    "error": f"No exported emoji message matched message_id={message_id} for contact '{contact_clean}'.",
+                }
+            if not req_md5:
+                if not emoji_msgs:
+                    return {"ok": False, "error": f"No emoji messages found for contact '{contact_clean}'."}
+                target_msg = emoji_msgs[-1]
+    elif not req_md5:
+        return {"ok": False, "error": "Provide either contact or a 32-char hex emoji_md5."}
+
+    resolved_md5 = ((target_msg.get("emoji_md5") if target_msg else "") or req_md5).strip().lower()
+    if not _SAFE_MD5_RE.match(resolved_md5):
+        return {
+            "ok": False,
+            "error": "Target emoji message has no valid 32-char hex emoji_md5.",
+        }
+
+    emo_ym = str(target_msg["timestamp"])[:7] if (target_msg and target_msg.get("timestamp")) else ""
+    wechat_root = _get_wechat_root()
+    emo_aes_key = _get_emoticon_aes_key()
+    db_index = _load_emoticon_db_index(wechat_root)
+    store_entry = db_index["store_files"].get(resolved_md5)
+
+    # 1. Try local WeChat cache / business/emoticon first (full assets -> static thumbnails)
+    candidates = _resolve_live_emoticon_candidates(
+        wechat_root=wechat_root,
+        emo_md5=resolved_md5,
+        emo_ym=emo_ym,
+        emoticon_aes_key=emo_aes_key,
+        store_entry=store_entry,
+    )
+
+    rendered_imgs: list[tuple[bytes, str]] = []
+    render_meta: dict[str, Any] = {}
+    used_fmt = ""
+    used_source = ""
+    for plain_bytes, fmt, src_label in candidates:
+        imgs, rmeta = _render_emoticon_frames(plain_bytes, fmt, frames=frames, max_width=max_width)
+        if imgs:
+            rendered_imgs = imgs
+            render_meta = rmeta
+            used_fmt = fmt
+            used_source = src_label
+            break
+
+    # 2. Optional CDN fallback when sticker is not yet cached locally on disk
+    if not rendered_imgs and allow_cdn_fallback:
+        merged_cdn_meta: dict[str, str] = {}
+        if resolved_md5 in db_index["non_store"]:
+            merged_cdn_meta.update(db_index["non_store"][resolved_md5])
+        if resolved_md5 in bundle_emoji_meta and isinstance(bundle_emoji_meta[resolved_md5], dict):
+            for fk, fv in bundle_emoji_meta[resolved_md5].items():
+                if fv and not merged_cdn_meta.get(fk):
+                    merged_cdn_meta[fk] = str(fv)
+        if merged_cdn_meta:
+            cdn_bytes, cdn_fmt, cdn_src = _fetch_emoticon_from_cdn(merged_cdn_meta)
+            if cdn_bytes and cdn_fmt:
+                imgs, rmeta = _render_emoticon_frames(cdn_bytes, cdn_fmt, frames=frames, max_width=max_width)
+                if imgs:
+                    rendered_imgs = imgs
+                    render_meta = rmeta
+                    used_fmt = cdn_fmt
+                    used_source = cdn_src
+
+    if not rendered_imgs:
+        hint = (
+            "Run ./extract_dat_key.sh to extract emoticon_aes_key into keys.json"
+            if not emo_aes_key
+            else "Sticker is not in local WeChat cache yet; re-export with sync_contact(incremental=False) "
+            "to capture CDN metadata in emoji_meta.json, or view the sticker in WeChat first."
+        )
+        return {
+            "ok": False,
+            "emoji_md5": resolved_md5,
+            "message_id": target_msg.get("id") if target_msg else None,
+            "error": f"Could not resolve or decode sticker {resolved_md5}. {hint}",
+        }
+
+    caption = ""
+    if target_msg:
+        caption = str(target_msg.get("content") or "")
+    if (not caption or caption == "[表情]") and resolved_md5 in db_index["captions"]:
+        caption = f"[表情] {db_index['captions'][resolved_md5]}"
+
+    meta_payload: dict[str, Any] = {
+        "ok": True,
+        "emoji_md5": resolved_md5,
+        "source": used_source,
+        "format": used_fmt,
+        "is_animated": bool(render_meta.get("is_animated", False)),
+        "total_frames": int(render_meta.get("total_frames", len(rendered_imgs))),
+        "frames_returned": len(rendered_imgs),
+        "frame_indices": render_meta.get("frame_indices", [0]),
+        "width": render_meta.get("width"),
+        "height": render_meta.get("height"),
+    }
+    if target_msg:
+        meta_payload["message_id"] = target_msg.get("id")
+        meta_payload["timestamp"] = target_msg.get("timestamp")
+        meta_payload["sender_name"] = target_msg.get("sender_name")
+    if caption:
+        meta_payload["content"] = caption
+
+    blocks: list[TextContent | ImageContent] = [
+        TextContent(type="text", text=json.dumps(meta_payload, ensure_ascii=False))
+    ]
+    for img_bytes, mime in rendered_imgs:
+        blocks.append(
+            ImageContent(type="image", data=base64.b64encode(img_bytes).decode("ascii"), mimeType=mime)
+        )
+    return blocks
 
 
 if __name__ == "__main__":

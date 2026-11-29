@@ -1030,34 +1030,39 @@ async function doPullImage(onProgress?: (line: any) => void): Promise<void> {
           }),
         );
       }, PULL_STALL_MS);
+      timer.unref?.();
     };
     // 发出请求即开始计时（防止守护进程拿不到清单时回调永不来）；并用 abortSignal 取消拉取。
     arm();
-    docker.pull(WECHAT_IMAGE, { abortSignal: ac.signal }, (err: any, s?: NodeJS.ReadableStream) => {
-      if (done) {
-        (s as any)?.destroy?.();
-        return;
-      }
-      if (err || !s) return finish(err || new Error('Docker 没有返回拉取进度'));
-      stream = s;
-      arm();
-      // 只有某层的状态或已下载字节数真的变化才算进展（修复 Docker 29 containerd 僵住仍高频重发相同 Downloading 事件）。
-      const lastByLayer = new Map<string, string>();
-      docker.modem.followProgress(
-        s,
-        (e: any) => finish(e),
-        (ev: any) => {
-          const id = String(ev?.id ?? '');
-          const key = `${ev?.status ?? ''}|${ev?.progressDetail?.current ?? ''}`;
-          if (lastByLayer.get(id) !== key) {
-            lastByLayer.set(id, key);
-            arm();
-          }
-          trackPullEvent(ev);
-          onProgress?.(ev);
-        },
-      );
-    });
+    try {
+      docker.pull(WECHAT_IMAGE, { abortSignal: ac.signal }, (err: any, s?: NodeJS.ReadableStream) => {
+        if (done) {
+          (s as any)?.destroy?.();
+          return;
+        }
+        if (err || !s) return finish(err || new Error('Docker 没有返回拉取进度'));
+        stream = s;
+        arm();
+        // 只有某层的状态或已下载字节数真的变化才算进展（修复 Docker 29 containerd 僵住仍高频重发相同 Downloading 事件）。
+        const lastByLayer = new Map<string, string>();
+        docker.modem.followProgress(
+          s,
+          (e: any) => finish(e),
+          (ev: any) => {
+            const id = String(ev?.id ?? '');
+            const key = `${ev?.status ?? ''}|${ev?.progressDetail?.current ?? ''}`;
+            if (lastByLayer.get(id) !== key) {
+              lastByLayer.set(id, key);
+              arm();
+            }
+            trackPullEvent(ev);
+            onProgress?.(ev);
+          },
+        );
+      });
+    } catch (e) {
+      finish(e);
+    }
   });
 }
 

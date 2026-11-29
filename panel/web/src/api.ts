@@ -67,6 +67,26 @@ export interface MemLimits {
 export interface InstanceWithStatus extends PanelInstance {
   runtime: RuntimeState;
   wechat: WechatStatus;
+  provision?: ProvisionInfo; // 容器还没建成时才有（移植上游 1f04426，#129）
+}
+
+export interface ProvisionInfo {
+  state: 'creating' | 'failed';
+  since?: number;
+  step?: 'pulling' | 'container';
+  downloadedMB?: number;
+  totalMB?: number;
+  at?: string;
+  error?: string;
+  hint?: string;
+}
+const fmtMB = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+export function provisionProgressText(p: ProvisionInfo): string {
+  if (p.step !== 'pulling') return '正在创建容器…';
+  const got = p.downloadedMB || 0;
+  const total = p.totalMB || 0;
+  if (!got) return '正在拉取实例镜像（首次约 1~2GB，连接镜像源中…）';
+  return `正在拉取实例镜像 · 已下载 ${fmtMB(got)}${total > got ? ` / ${fmtMB(total)}` : ''}`;
 }
 
 export interface VolEntry {
@@ -119,6 +139,31 @@ function uploadHttpError(status: number): string {
   if (status === 413) return '文件太大：超过了上传上限，或反向代理限制了上传大小（nginx 需调大 client_max_body_size）';
   if (status === 502 || status === 504) return `上传失败（HTTP ${status}）：反向代理超时，或面板正在重启`;
   return `上传失败（HTTP ${status}）`;
+}
+
+// 粘贴图片的超时：30 秒起步，再按 32KB/s 给足传输时间（移植上游 4436fe1 + 82f86d9）
+export function pasteImageTimeoutMs(size: number): number {
+  return 30_000 + Math.ceil(size / 32_768) * 1000;
+}
+export function pasteImageHttpError(status: number, size: number): string {
+  if (status === 413) {
+    return `图片（${fmtUploadSize(size)}）被反向代理拒收（HTTP 413）：反代限制了上传大小，nginx 默认只放行 1MB，请把 client_max_body_size 调大（如 50m）`;
+  }
+  if (status === 502 || status === 504) return `粘贴图片失败（HTTP ${status}）：反向代理超时，或面板正在重启`;
+  return `粘贴图片失败（HTTP ${status}）`;
+}
+export interface PasteError extends Error {
+  status?: number;
+  code?: string;
+  kind?: 'network' | 'timeout';
+}
+// 本页面被别处打开的页面接管了（见 controlStatus，移植上游 3642608）
+export interface Superseded {
+  by: string; // 「用户名（设备）」
+  at: number;
+}
+function pasteError(message: string, extra: Partial<PasteError>): PasteError {
+  return Object.assign(new Error(message), extra);
 }
 
 // 原始二进制上传（File 直传 application/octet-stream），带上传进度（fetch 拿不到上传进度，这里用 XHR）
@@ -179,6 +224,11 @@ async function waitVolumeJob(id: string, job: string, onStage?: (stage: string) 
   }
 }
 
+// 本页面的「查看者」标识，每次整页加载生成一个。同一实例同一时间只在一处显示：面板据此认出被别处接管的页面，
+// 挡住它的自动重连和输入（见服务端「单连接」，移植上游 3642608）。用 getRandomValues 而不是 randomUUID：后者只在 HTTPS 下有。
+export const VIEWER_ID = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+const viewerHeader = { 'x-woc-viewer': VIEWER_ID };
+
 async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   // 仅在有 body 时声明 JSON content-type：否则 Fastify 对「空 body + application/json」会报 400
   const headers = opts.body ? { 'content-type': 'application/json', ...opts.headers } : opts.headers;
@@ -230,7 +280,7 @@ export const api = {
   // 微信实例
   listInstances: () => req<{ instances: InstanceWithStatus[] }>('/api/instances'),
   createInstance: (name: string, allowedUserIds: string[] = [], reuseVolume?: string, appType: AppType = 'wechat') =>
-    req<{ instance: PanelInstance }>('/api/admin/instances', {
+    req<{ instance: PanelInstance; started?: boolean }>('/api/admin/instances', {
       method: 'POST',
       body: JSON.stringify({ name, allowedUserIds, reuseVolume: reuseVolume || undefined, appType }),
     }),
@@ -268,7 +318,7 @@ export const api = {
   },
   instanceWechatInstall: (id: string) => req(`/api/admin/instances/${id}/wechat/install`, { method: 'POST' }),
   instanceWechatUpdate: (id: string) => req(`/api/admin/instances/${id}/wechat/update`, { method: 'POST' }),
-  instanceStart: (id: string) => req(`/api/admin/instances/${id}/start`, { method: 'POST' }),
+  instanceStart: (id: string) => req<{ ok: boolean; started?: boolean }>(`/api/admin/instances/${id}/start`, { method: 'POST' }),
   instanceStop: (id: string) => req(`/api/admin/instances/${id}/stop`, { method: 'POST' }),
   instanceRestart: (id: string) => req(`/api/admin/instances/${id}/restart`, { method: 'POST' }),
   instanceUpgrade: (id: string) => req(`/api/admin/instances/${id}/upgrade`, { method: 'POST' }),
@@ -291,18 +341,29 @@ export const api = {
     if (!res.headers.get('content-type')?.startsWith('image/png')) throw new Error('图片响应无效，请检查登录状态');
     return res.blob();
   },
-  pasteImage: async (id: string, file: File) => {
+  pasteImage: async (id: string, file: Blob) => {
     const abort = new AbortController();
-    const timer = window.setTimeout(() => abort.abort(), 70000);
+    const ms = pasteImageTimeoutMs(file.size);
+    const timer = window.setTimeout(() => abort.abort(), ms);
+    let res: Response;
     try {
-      const res = await apiFetch(`/api/instances/${id}/paste-image?type=${encodeURIComponent(file.type)}`, {
+      res = await apiFetch(`/api/instances/${id}/paste-image?type=${encodeURIComponent(file.type)}`, {
         method: 'POST', credentials: 'same-origin', signal: abort.signal,
-        headers: { 'content-type': 'application/octet-stream' }, body: file,
+        headers: { 'content-type': 'application/octet-stream', ...viewerHeader }, body: file,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.outcome !== 'dispatched') throw new Error(data.error || '粘贴结果未知，请检查输入框；不会自动重试');
-      return data;
-    } finally { window.clearTimeout(timer); }
+    } catch (e: any) {
+      if (abort.signal.aborted) {
+        throw pasteError(`粘贴图片超时（${Math.round(ms / 1000)} 秒没传完）：网络太慢或反向代理卡住了上传，可改用「文件」发送`, { kind: 'timeout' });
+      }
+      if (/重新验证/.test(e?.message || '')) throw e;
+      throw pasteError('粘贴图片失败：连接中断（网络断开，或反向代理限制了上传大小 / 时长）', { kind: 'network' });
+    } finally {
+      window.clearTimeout(timer);
+    }
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok) throw pasteError(data?.error || pasteImageHttpError(res.status, file.size), { status: res.status, code: data?.code });
+    if (data?.outcome !== 'dispatched') throw new Error(data?.error || '粘贴结果未知，请检查输入框；不会自动重试');
+    return data;
   },
   downloadFileUrl: (id: string, name: string) => `/api/instances/${id}/download?name=${encodeURIComponent(name)}`,
   deleteFile: (id: string, name: string) => req(`/api/instances/${id}/files?name=${encodeURIComponent(name)}`, { method: 'DELETE' }),
@@ -339,13 +400,17 @@ export const api = {
     await waitVolumeJob(id, job, onStage);
   },
 
-  // 多端协作：操作控制权
-  controlStatus: (id: string) => req<{ free: boolean; mine: boolean; holder: string | null }>(`/api/instances/${id}/control`),
-  controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/beat`, { method: 'POST' }),
-  controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/take`, { method: 'POST' }),
+  // 操作控制权；superseded 非空 = 本页面已被别处打开的页面接管（同一实例同一时间只在一处显示）
+  controlStatus: (id: string) =>
+    req<{ free: boolean; mine: boolean; holder: string | null; superseded?: Superseded | null }>(`/api/instances/${id}/control`, {
+      headers: viewerHeader,
+    }),
+  controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/beat`, { method: 'POST', headers: viewerHeader }),
+  controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/take`, { method: 'POST', headers: viewerHeader }),
   typeInInstance: (id: string, text: string, opts: { focusChat?: boolean; send?: boolean } = {}) =>
-    req(`/api/instances/${id}/type`, { method: 'POST', body: JSON.stringify({ text, ...opts }) }),
-  keyInInstance: (id: string, key: string) => req(`/api/instances/${id}/key`, { method: 'POST', body: JSON.stringify({ key }) }),
+    req(`/api/instances/${id}/type`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text, ...opts }) }),
+  keyInInstance: (id: string, key: string) =>
+    req(`/api/instances/${id}/key`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ key }) }),
 
   // 桌面壁纸
   listBackgrounds: (id: string) => req<{ backgrounds: string[] }>(`/api/admin/instances/${id}/backgrounds`),

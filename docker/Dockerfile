@@ -1,6 +1,6 @@
 # WechatOnCloud —— 在浏览器里访问服务端微信
 # 基于 linuxserver 的 KasmVNC 基础镜像（多架构 amd64/arm64）：
-# 自带 Xvfb + openbox + KasmVNC + web 客户端(3000/3001)
+# 自带 openbox + nginx(3000/3001) + kclient(音频/文件) + s6 服务编排；KasmVNC 本身换成官方发布包（见下方版本锚定）
 FROM lscr.io/linuxserver/baseimage-kasmvnc:debianbookworm
 
 # 微信本体不再在构建时下载/安装，改为运行时由面板点击下载、解压到数据卷 /config
@@ -52,6 +52,41 @@ RUN set -eux; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
 
+# ⚠️ KasmVNC 版本锚定（移植上游 3642608）：用 Kasm 官方 bookworm 包替换 base 镜像冻结在 2024-12 的旧版，
+# 解决 lastActiveAt 致命错误、非正常断线不自动重连、WebSocket 握手溢出，且编码更省 CPU。
+ARG KASMVNC_VERSION=1.5.2
+ARG KASMVNC_SHA256_AMD64=5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993
+ARG KASMVNC_SHA256_ARM64=b847429cbcf95736fdd5c3be682eea38cae4d689f012eec9c2d5f221b175d1c2
+ARG TARGETARCH
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      amd64) sha="${KASMVNC_SHA256_AMD64}" ;; \
+      arm64) sha="${KASMVNC_SHA256_ARM64}" ;; \
+      *) echo "不支持的架构：$arch" >&2; exit 1 ;; \
+    esac; \
+    deb="/tmp/kasmvncserver_${KASMVNC_VERSION}_${arch}.deb"; \
+    curl -fsSL --retry 3 -o "$deb" \
+      "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VERSION}/kasmvncserver_debian_bookworm_${KASMVNC_VERSION}_${arch}.deb"; \
+    echo "${sha}  ${deb}" | sha256sum -c -; \
+    rm -f /usr/share/kasmvnc /etc/kasmvnc /usr/lib/kasmvncserver; \
+    rm -rf /usr/local/share/kasmvnc /usr/local/lib/kasmvnc /usr/local/bin/KasmVNC; \
+    rm -f /usr/local/bin/Xvnc /usr/local/bin/vncserver /usr/local/bin/vncconfig /usr/local/bin/vncpasswd \
+          /usr/local/bin/kasmvncpasswd /usr/local/bin/kasmxproxy; \
+    mv /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/nodesource.list /tmp/ 2>/dev/null || true; \
+    apt-get -o Acquire::Languages=none -o Acquire::Retries=3 update; \
+    apt-get install -y --no-install-recommends "$deb"; \
+    mv /tmp/docker.list /tmp/nodesource.list /etc/apt/sources.list.d/ 2>/dev/null || true; \
+    rm -f "$deb"; \
+    ln -s /usr/bin/Xkasmvnc /usr/local/bin/Xvnc; \
+    ln -s /usr/share/kasmvnc /usr/local/share/kasmvnc; \
+    mkdir -p /usr/share/kasmvnc/www/Downloads; \
+    chown 1000:1000 /usr/share/kasmvnc/www/Downloads; \
+    dpkg-query -W kasmvncserver; \
+    test -x /usr/local/bin/Xvnc && test -f /usr/share/kasmvnc/www/index.html; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
 # 字体/字体配置目录都在会话 HOME=/config 下（数据卷，运行时才挂载），故不在此预建；
 # 由 autostart 在启动时按需 mkdir + 建 ~/.local/share/fonts → /config/.fonts 软链（见 docker/autostart）。
 
@@ -59,15 +94,21 @@ ENV LANG=zh_CN.UTF-8 \
     LC_ALL=zh_CN.UTF-8 \
     LIBGL_ALWAYS_SOFTWARE=1
 
-# 改 KasmVNC web 客户端的 webpack 产物 dist/*.bundle.js：
-#  (1) 默认开启 IME 输入模式：本地（客户端）输入法打中文，拼音联想在本地完成、只把成品汉字
-#      发进容器，无需容器内装 IME。默认值仅在浏览器未存过该设置时生效，不覆盖用户手动改过的偏好。
-#  (2) 修复 noVNC 中文 IME 输入：原实现靠隐藏 textarea 差分逐字符重发 keysym，会泄漏中间拼音、
-#      累积不 reset、退格风暴，导致大量丢字 / ~21 字卡住 / 跨浏览器不稳。改为只在 compositionend
-#      用 e.data 直发成品字符串（详见 woc-www-patch.sh / woc-ime.pl）。
-# 注意：实际加载的是 webpack 产物 dist/main.bundle.js（app/ui.js 是未打包源码、运行时不加载），故必须改 bundle。
-COPY woc-www-patch.sh woc-ime.pl /woc/
-RUN chmod 755 /woc/woc-www-patch.sh && chmod 644 /woc/woc-ime.pl && /woc/woc-www-patch.sh
+# 改 KasmVNC 1.5.x web 客户端（Vite 打包的 assets/ui-*.js）：
+#  (1) 默认开启 IME 输入模式
+#  (2) IME 合成中的文字不再按 keysym 实时发给远端（由面板无感输入统一经 xdotool 转发）
+#  (3) 读浏览器剪贴板 getType() 抛错（kasmtech/KasmVNC#373）不再触发致命浮层
+COPY woc-www-patch.sh /woc/
+RUN chmod 755 /woc/woc-www-patch.sh && /woc/woc-www-patch.sh
+
+# KasmVNC 不再去取 image/png 剪贴板（移植上游 4436fe1，#165「大于 1M 的图片粘贴卡死」）；
+# 同时改 -NeverShared（移植上游 3642608）：同一实例同一时间只保留一条桌面连接，避免 KasmVNC#371 多连接编码缓存泄漏与双 ws 卡死。
+RUN f=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
+    grep -q -- '-DLP_ClipTypes' "$f" || sed -i 's|/usr/local/bin/Xvnc \$DISPLAY \\|/usr/local/bin/Xvnc $DISPLAY -DLP_ClipTypes text/html \\|' "$f"; \
+    sed -i 's/-AlwaysShared/-NeverShared/' "$f"; \
+    grep -q -- '/usr/local/bin/Xvnc \$DISPLAY -DLP_ClipTypes text/html \\' "$f"; \
+    grep -q -- '-NeverShared \\' "$f"; \
+    ! grep -q -- '-AlwaysShared' "$f"
 
 # Openbox 默认把所有窗口强制最大化。微信小程序窗口（WeChatAppEx 进程，无 WM_CLASS）被拉成整屏后，
 # 小程序按 rpx 随窗口宽度等比放大，元件变得巨大（用电脑浏览器连也像手机缩放）。

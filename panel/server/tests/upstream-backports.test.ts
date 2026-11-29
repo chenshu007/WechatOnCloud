@@ -30,7 +30,8 @@ function fakeDocker(t: any, options: { inspectError?: any; imageError?: any; rem
     events.push('create'); created = config;
     return { start: async () => events.push('start'), remove: async () => events.push('remove-new') };
   });
-  t.mock.method(Docker.prototype, 'pull', (_ref: string, callback: any) => {
+  t.mock.method(Docker.prototype, 'pull', (_ref: string, optsOrCb: any, maybeCb?: any) => {
+    const callback = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
     events.push('pull'); callback(options.pullError || new Error('Registry calls forbidden in test'));
   });
   return { events, get created() { return created; } };

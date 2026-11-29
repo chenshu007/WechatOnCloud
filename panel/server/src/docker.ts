@@ -1,8 +1,9 @@
-import { IMAGE_PASTE_SCRIPT, PasteError, validatePasteImage, withInstanceInput } from './image-paste.js';
+import { IMAGE_PASTE_SCRIPT, PASTE_IMAGE_PNG_MAX, PASTE_IMAGE_PNG_TOO_BIG, PasteError, validatePasteImage, withInstanceInput } from './image-paste.js';
 import { parseTransferFiles } from './transfer-format.js';
 import { StringDecoder } from 'node:string_decoder';
 import { hostname } from 'node:os';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { appendInstanceLog, deleteInstanceLog, appendPanelLog, readInstanceLog, readPanelLog, filterSince } from './logs.js';
 import http from 'node:http';
 import { PassThrough } from 'node:stream';
@@ -11,6 +12,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import Docker from 'dockerode';
 import { tarArchive, tarEntry, tarFileStream, tarSingleFile, openTarStream, scanArchive, sniffArchive } from './tar.js';
 import { instanceAppType, requireSupportedApp, type Instance } from './store.js';
+import { describeHostCpu, describeHostMemPolicy, summarizeMinidump } from './crash-diag.js';
 
 const WECHAT_IMAGE = process.env.WOC_WECHAT_IMAGE || 'ghcr.io/gloridust/wechat-on-cloud:latest';
 const PUID = process.env.PUID || '1000';
@@ -24,6 +26,9 @@ const SHM_SIZE = 1024 * 1024 * 1024; // 1gb
 // 真实可用 GPU 想启用硬件编码：面板侧设 WOC_ENABLE_GPU=1，并让面板可见宿主 /dev/dri
 // （如同摄像头，把宿主 /dev 挂到 /host-dev，或设 WOC_DRI_DEVICES 显式指定）。
 const ENABLE_GPU = process.env.WOC_ENABLE_GPU === '1';
+// #134（移植上游 f6ec3f6）：宿主内核禁用 IPv6（ipv6.disable=1）时，实例 nginx 默认 `listen [::]` 绑定失败，
+// 远程桌面全挂。同一内核下所有容器看到的 /proc/net/if_inet6 一致；也可用 WOC_DISABLE_IPV6=1 强制。
+const NO_IPV6 = /^(1|true|yes)$/i.test(process.env.WOC_DISABLE_IPV6 || '') || (process.platform === 'linux' && !existsSync('/proc/net/if_inet6'));
 
 // 可选：给每个实例容器设内存上限（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
 // 默认 0 = 不限制（保持原行为）。命中上限时容器内 OOM 杀进程、由 s6 自动重启 VNC。
@@ -64,35 +69,217 @@ function realisticMac(id: string): string {
 
 const docker = new Docker(); // 默认连 /var/run/docker.sock
 
-// 面板自身所在的 docker 网络名；新实例都 attach 到它，便于按容器名互访。
-let networkName: string | null = process.env.WOC_DOCKER_NETWORK || null;
+// 实例接入的 docker 网络名。默认是实例专用网络（见 ensureNetwork）；WOC_DOCKER_NETWORK 显式指定时用指定的。
+const EXPLICIT_NETWORK = (process.env.WOC_DOCKER_NETWORK || '').trim() || null;
+const INSTANCE_NETWORK = (process.env.WOC_INSTANCE_NETWORK || '').trim() || 'woc-instances';
+let networkName: string | null = null;
 
 export type RuntimeState = 'running' | 'stopped' | 'missing';
 
-// 启动时探测面板自身网络（容器内 hostname = 容器短 id）。失败不致命：
-// 退回 WOC_DOCKER_NETWORK 或 null（null 时用 docker 默认 bridge，靠 IP 不靠名字会有问题，故尽量探测成功）。
-export async function ensureNetwork(): Promise<string | null> {
-  if (networkName) return networkName;
-  // 找到「面板自身容器」以读取它所在网络，新建实例就接到同一网络，反代才能按容器名访问到实例。
-  // 候选依次：① 容器 hostname（默认 = 自身短 ID）② 已知面板容器名。
-  // 关键兜底：面板经「一键更新」自更新后，其 hostname 可能被复刻成【旧容器 ID】（已删除），① 会 404，
-  // 这时必须按容器名 ② 找到自己，否则探测失败→新建/重启的实例落到默认 bridge 网络→反代按名访问不到→502 黑屏。
-  const candidates = [hostname(), process.env.WOC_PANEL_CONTAINER || 'woc-panel'];
+// 面板自身容器的完整 ID：docker 把 /etc/hostname、/etc/hosts、/etc/resolv.conf 从
+// <数据目录>/containers/<id>/ 绑定挂进容器，mountinfo 里带着这个 ID，与容器名、hostname 都无关（移植上游 2cb3f1e）。
+function selfIdFromMounts(): string | null {
+  try {
+    const m = readFileSync('/proc/self/mountinfo', 'utf8').match(
+      /\/([0-9a-f]{64})\/(?:userdata\/)?(?:hostname|hosts|resolv\.conf) \/etc\//,
+    );
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+// 找到「面板自身容器」：依次尝试 mountinfo 容器 ID → hostname → WOC_PANEL_CONTAINER/woc-panel。
+export async function inspectSelf(): Promise<any | null> {
+  const candidates = [selfIdFromMounts(), hostname(), process.env.WOC_PANEL_CONTAINER || 'woc-panel'];
   for (const cand of candidates) {
     if (!cand) continue;
     try {
-      const info = await docker.getContainer(cand).inspect();
-      const nets = Object.keys(info.NetworkSettings?.Networks || {}).filter((n) => n !== 'none' && n !== 'host');
-      if (nets.length > 0) {
-        networkName = nets[0];
-        return networkName;
-      }
+      return await docker.getContainer(cand).inspect();
     } catch {
       /* 该候选找不到/读不到，尝试下一个 */
     }
   }
+  return null;
+}
+
+const netsOf = (self: any): string[] =>
+  Object.keys(self?.NetworkSettings?.Networks || {})
+    .filter((n) => n !== 'none' && n !== 'host')
+    .sort();
+async function selfNetworks(): Promise<string[] | null> {
+  const self = await inspectSelf();
+  return self ? netsOf(self) : null;
+}
+
+// socket-proxy 拒绝时 docker 报错里带着整页 HTML，写日志前去掉标签压成一行（移植上游 b1033a6）
+const oneLine = (s: string): string => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+
+const networkWarned = new Set<string>();
+function warnNetworkOnce(key: string, msg: string): void {
+  if (networkWarned.has(key)) return;
+  networkWarned.add(key);
+  appendPanelLog('WARN', msg);
+}
+
+// ---------- 实例专用网络（移植上游 5ba0d20） ----------
+// 实例只接入专用网络（默认 woc-instances），面板以 GwPriority=-1 接上，与同网其他容器和面板自身隔离。
+let isolatedNet: { subnet: string; gateway: string } | null = null;
+
+async function attachSelfToInstanceNetwork(self: any): Promise<void> {
+  const net = docker.getNetwork(INSTANCE_NETWORK);
+  let info: any = await net.inspect().catch((e: any) => {
+    if (e?.statusCode === 404) return null;
+    throw e;
+  });
+  if (!info) {
+    await docker
+      .createNetwork({ Name: INSTANCE_NETWORK, Driver: 'bridge', CheckDuplicate: true, Labels: { 'com.wechatoncloud.role': 'instances' } } as any)
+      .catch((e: any) => {
+        if (e?.statusCode !== 409) throw e;
+      });
+    info = await net.inspect();
+    appendPanelLog('INFO', `已创建实例专用网络 ${INSTANCE_NETWORK}，之后新建 / 重启的实例都接到这里，与面板所在的其它网络隔离`);
+  }
+  if (!netsOf(self).includes(INSTANCE_NETWORK)) {
+    try {
+      await net.connect({ Container: self.Id, EndpointConfig: { GwPriority: -1 } } as any);
+    } catch (e: any) {
+      if (!/already exists|already attached/i.test(String(e?.message))) throw e;
+    }
+  }
+  const cfg = (info?.IPAM?.Config || []).find((c: any) => c?.Subnet && !String(c.Subnet).includes(':'));
+  isolatedNet = cfg ? { subnet: String(cfg.Subnet), gateway: String(cfg.Gateway || '') } : null;
+}
+
+// 请求是否来自实例专用网络（网关除外：经宿主转发进来的请求源地址是网关）。
+export function isFromInstanceNetwork(addr: string | undefined): boolean {
+  if (!isolatedNet || !addr) return false;
+  const ip = addr.replace(/^::ffff:/, '');
+  if (!ip || ip === isolatedNet.gateway || ip.includes(':')) return false;
+  const [base, bits] = isolatedNet.subnet.split('/');
+  const toInt = (x: string) => x.split('.').reduce((a, o) => (a << 8) + (Number(o) & 255), 0) >>> 0;
+  const n = Number(bits);
+  if (!(n >= 0 && n <= 32)) return false;
+  const mask = n === 0 ? 0 : (~0 << (32 - n)) >>> 0;
+  return ((toInt(ip) & mask) >>> 0) === ((toInt(base) & mask) >>> 0);
+}
+
+export function instanceNetworkName(): string | null {
+  return isolatedNet ? INSTANCE_NETWORK : null;
+}
+
+// 面板容器被 compose / 外部工具重建后运行时接上的专用网络会丢失：启动后补查并每 2 分钟复查。
+export function watchInstanceNetwork(): void {
+  if (EXPLICIT_NETWORK) return;
+  const tick = async () => {
+    const self = await inspectSelf().catch(() => null);
+    if (!self || netsOf(self).includes(INSTANCE_NETWORK)) return;
+    const was = networkName === INSTANCE_NETWORK;
+    try {
+      await attachSelfToInstanceNetwork(self);
+      networkName = INSTANCE_NETWORK;
+      appendPanelLog(
+        was ? 'WARN' : 'INFO',
+        was
+          ? `面板不在实例专用网络 ${INSTANCE_NETWORK} 上了（容器被重建过？），已重新接上`
+          : `已接入实例专用网络 ${INSTANCE_NETWORK}，之后新建 / 重启的实例都接到这里`,
+      );
+    } catch (e: any) {
+      if (was) appendPanelLog('ERROR', `面板重新接入实例专用网络 ${INSTANCE_NETWORK} 失败：${oneLine(String(e?.message || e))}`);
+    }
+  };
+  setTimeout(() => void tick(), 15_000).unref();
+  setInterval(() => void tick(), 2 * 60 * 1000).unref();
+}
+
+// 探测/准备实例接入的 Docker 网络：优先实例专用网络；WOC_DOCKER_NETWORK 显式指定时用指定的；
+// 都不行时退回面板自身所在的非 bridge 网络。
+let ensuring: Promise<string | null> | null = null;
+export function ensureNetwork(): Promise<string | null> {
+  if (networkName) return Promise.resolve(networkName);
+  if (!ensuring) ensuring = resolveNetwork().finally(() => (ensuring = null));
+  return ensuring;
+}
+async function resolveNetwork(): Promise<string | null> {
+  if (EXPLICIT_NETWORK) return (networkName = EXPLICIT_NETWORK);
+  const self = await inspectSelf();
+  if (self) {
+    try {
+      await attachSelfToInstanceNetwork(self);
+      return (networkName = INSTANCE_NETWORK);
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      warnNetworkOnce(
+        'isolation',
+        `没能建立实例专用网络 ${INSTANCE_NETWORK}（${oneLine(msg)}），实例暂时仍接到面板所在的网络、与同网络的其它容器互通。` +
+          (/403|forbidden|denied/i.test(msg) ? '多见于 socket-proxy 加固部署没开放 NETWORKS 权限，见 doc/安全加固.md' : ''),
+      );
+    }
+  }
+  const nets = self ? netsOf(self) : null;
+  const pick = nets?.find((n) => n !== 'bridge') || nets?.[0] || null;
+  if (pick === 'bridge') {
+    warnNetworkOnce(
+      'bridge',
+      '面板在 Docker 默认 bridge 网络上，该网络不能按容器名互访，实例桌面会打不开（502）。' +
+        '请用 docker compose 部署（自带独立网络），或把面板接到自定义网络后重建面板',
+    );
+  }
+  if (pick) {
+    networkName = pick;
+    return networkName;
+  }
   console.warn('[docker] 无法探测面板网络（本地开发或缺少 docker.sock 时正常）');
-  return networkName;
+  warnNetworkOnce(
+    'none',
+    nets
+      ? '面板容器没有可用的 Docker 网络，新建/重启的实例将落到默认 bridge，桌面会打不开（502）'
+      : '找不到面板自身容器，无法确定它所在的 Docker 网络，新建/重启的实例将落到默认 bridge，桌面可能打不开（502）。' +
+          '可在 .env 设 WOC_DOCKER_NETWORK=<面板所在网络名> 后 docker compose up -d',
+  );
+  return null;
+}
+
+// 启动时体检一次（只记日志、不动实例）：检查显式网络、失联实例（#103）以及还在共享网络上的老实例。
+export async function checkInstanceNetworks(instances: Instance[]): Promise<void> {
+  const nets = await selfNetworks();
+  if (!nets) return;
+  if (EXPLICIT_NETWORK && !nets.includes(EXPLICIT_NETWORK)) {
+    warnNetworkOnce(
+      'explicit',
+      `WOC_DOCKER_NETWORK=${EXPLICIT_NETWORK}，但面板自己不在这个网络上（面板所在：${nets.join(', ') || '无'}），` +
+        '实例会接到面板访问不到的网络。请改成面板所在的网络名，或清空它让面板自动探测',
+    );
+  }
+  const shared = new Set(nets.filter((n) => n !== 'bridge'));
+  if (!shared.size) return;
+  const stray: string[] = [];
+  const pending: string[] = [];
+  for (const inst of instances) {
+    try {
+      const info: any = await docker.getContainer(inst.containerName).inspect();
+      const own = Object.keys(info.NetworkSettings?.Networks || {});
+      if (isolatedNet && !own.includes(INSTANCE_NETWORK)) pending.push(`「${inst.name}」`);
+      if (!info.State?.Running) continue;
+      if (!own.some((n) => shared.has(n))) stray.push(`「${inst.name}」(${own.join('/') || '无网络'})`);
+    } catch {
+      /* 容器不存在 */
+    }
+  }
+  if (pending.length) {
+    appendPanelLog(
+      'INFO',
+      `实例${pending.join('、')} 还在面板所在的共享网络上，下次重启 / 升级时会自动迁到专用网络 ${INSTANCE_NETWORK}（数据与设备标识不变）；想立即隔离可在管理页点「重启」`,
+    );
+  }
+  if (stray.length) {
+    appendPanelLog(
+      'WARN',
+      `实例${stray.join('、')} 与面板（${[...shared].join(', ')}）不在同一 Docker 网络，面板连不到它们，桌面会打不开。` +
+        '在面板里点这些实例的「重启」即可重建到面板网络（数据保留）',
+    );
+  }
 }
 
 // 摄像头直通：把宿主的 v4l2 视频设备映射进实例容器
@@ -172,6 +359,8 @@ function envList(inst: Instance): string[] {
   ];
   // baseimage 仅检查该变量是否「已设置」（值无关），设上即不再给 Xvnc 加 -hw3d。
   if (!ENABLE_GPU) env.push('DISABLE_DRI=1');
+  // baseimage 的 init-nginx 同样只看是否已设置：设了就从 nginx 配置里删掉 `listen [::]`（#134）。
+  if (NO_IPV6) env.push('DISABLE_IPV6=1');
   // 透传 os 伪装开关给容器内的 00-woc-identity 钩子（决定是否把 /etc/os-release 改成 deepin）。
   env.push(`WOC_SPOOF_OS=${SPOOF_OS ? '1' : '0'}`);
   // v1.2.0 多应用：透传应用类型给 02-woc-app 钩子（写入 /config/.woc-app，autostart 据此启动）。
@@ -182,25 +371,100 @@ function envList(inst: Instance): string[] {
   return env;
 }
 
-// 确保微信镜像在本地存在；缺失则从 GHCR 拉取（首次新建实例时镜像通常还没拉过）。
-async function ensureImage(): Promise<void> {
+// 确保微信镜像在本地存在；缺失则从镜像源拉取（首次新建实例时镜像通常还没拉过）。
+// instId：拉取开始/结束同步记进实例持久日志（移植上游 1f04426，#129）。
+async function ensureImage(instId?: string): Promise<void> {
   try {
     await docker.getImage(WECHAT_IMAGE).inspect();
     return;
   } catch {
     /* 本地没有，下面拉取 */
   }
-  // 首次新建实例常卡在这一步（NAS 直连 docker.io 拉取超时，见 README）。这里前后都打日志：
-  // 若诊断包里只见"开始拉取"而无"完成/失败"，即可定位为拉取卡死。
   appendPanelLog('INFO', `本地无实例镜像 ${WECHAT_IMAGE}，开始拉取（首次较慢；NAS 直连 docker.io 可能超时）…`);
+  if (instId) appendInstanceLog(instId, `本地没有实例镜像，开始拉取 ${WECHAT_IMAGE}（约 1~2GB，首次较慢）`);
   const t0 = Date.now();
   try {
     await pullImage();
     appendPanelLog('INFO', `实例镜像拉取完成 ${WECHAT_IMAGE}（耗时 ${Math.round((Date.now() - t0) / 1000)}s）`);
+    if (instId) appendInstanceLog(instId, `实例镜像拉取完成（耗时 ${Math.round((Date.now() - t0) / 1000)}s）`);
   } catch (e: any) {
     appendPanelLog('ERROR', `实例镜像拉取失败 ${WECHAT_IMAGE}（耗时 ${Math.round((Date.now() - t0) / 1000)}s）：${e?.message || e}`);
-    throw e;
+    throw provisionError('pull', e, WECHAT_IMAGE);
   }
+}
+
+// ---------- 创建失败的人话（移植上游 1f04426，#129） ----------
+export type ProvisionStage = 'pull' | 'volume' | 'create' | 'start';
+export class ProvisionError extends Error {
+  constructor(
+    readonly stage: ProvisionStage,
+    readonly summary: string,
+    readonly advice: string,
+    readonly raw: string,
+  ) {
+    super(`${summary}：${raw}`);
+  }
+}
+
+const STAGE_LABEL: Record<ProvisionStage, string> = {
+  pull: '拉取实例镜像失败',
+  volume: '准备数据目录失败',
+  create: '创建容器失败',
+  start: '启动容器失败',
+};
+
+function provisionError(stage: ProvisionStage, e: any, image = WECHAT_IMAGE): ProvisionError {
+  if (e instanceof ProvisionError) return e;
+  const raw = String(e?.message || e || '未知错误').trim();
+  const m = raw.toLowerCase();
+  const retry = '再点卡片上的「重试创建」';
+  let reason = '';
+  let advice = '';
+  if (/connect (econnrefused|enoent).*docker\.sock|econnrefused.*2375|socket hang up/.test(m)) {
+    reason = '面板连不上 Docker';
+    advice = `检查 docker.sock 是否挂进了面板容器（加固部署则看 socket-proxy 是否在运行），${retry}。`;
+  } else if (/no space left on device/.test(m)) {
+    reason = '宿主磁盘空间不足';
+    advice = `清理宿主磁盘（可先在「管理 → 系统」清掉残留的容器和数据卷），${retry}。`;
+  } else if (stage === 'pull') {
+    const pullTips =
+      `面板经 Docker 直连镜像源，NAS 界面里的「加速」一般管不到。任选其一后点「重试创建」：` +
+      `① 在 NAS 的 Docker 镜像页（或宿主 docker pull）手动拉取 ${image}，面板会直接复用；` +
+      `② 把 .env 的 WOC_IMAGE_PREFIX 换成能连上的源（如 ghcr.nju.edu.cn/gloridust），docker compose up -d 重建面板；` +
+      `③ 给 Docker 配镜像加速器（daemon.json 的 registry-mirrors）。`;
+    if (e?.stalled) {
+      reason = `${Math.round(PULL_STALL_MS / 60000)} 分钟没有任何下载进度，网络卡住了`;
+      advice = pullTips;
+    } else if (/toomanyrequests|rate limit/.test(m)) {
+      reason = '镜像源限流，拉取次数超限';
+      advice = `Docker Hub 对匿名拉取按出口 IP 限次。等一段时间再点「重试创建」，或把 .env 的 WOC_IMAGE_PREFIX 换成别的源，docker compose up -d 重建面板。`;
+    } else if (/manifest unknown|not found|does not exist|pull access denied|denied|unauthorized|no matching manifest/.test(m)) {
+      reason = /no matching manifest/.test(m) ? '镜像源上没有适合本机 CPU 架构的版本' : '镜像源上找不到这个镜像，或需要登录';
+      advice = `核对 .env 的 WOC_IMAGE_PREFIX / WOC_VERSION 有没有写错，或确认本地已构建 ${image} 后点「重试创建」。`;
+    } else {
+      reason = '连不上镜像源：网络受限、被墙或代理有问题';
+      advice = pullTips;
+    }
+  } else if (stage === 'volume') {
+    advice = `检查实例数据卷或宿主挂载目录权限与空间，${retry}。`;
+  } else if (/minimum memory limit/.test(m)) {
+    reason = 'WOC_INSTANCE_MEM_GB 设得太小';
+    advice = `把 .env 里的 WOC_INSTANCE_MEM_GB 调大（建议 3~4）或留空，docker compose up -d 重建面板后点「重试创建」。`;
+  } else if (/error gathering device information|no such file or directory/.test(m) && /\/dev\//.test(m)) {
+    reason = '指定的设备在宿主上不存在';
+    advice = `检查 .env 里的 WOC_VIDEO_DEVICES / WOC_DRI_DEVICES，改正或留空后 docker compose up -d 重建面板，${retry}。`;
+  } else if (/network .*not found/.test(m)) {
+    reason = '实例要接入的 Docker 网络不存在';
+    advice = `检查 .env 里的 WOC_DOCKER_NETWORK（留空即由面板自动处理），docker compose up -d 重建面板后点「重试创建」。`;
+  }
+  if (!advice) advice = '点卡片上的「重试创建」再试一次；仍然失败请在「管理 → 系统」导出诊断包排查。';
+  const summary = reason ? `${STAGE_LABEL[stage]}（${reason}）` : STAGE_LABEL[stage];
+  return new ProvisionError(stage, summary, advice, raw);
+}
+
+export function describeProvisionError(e: any): { summary: string; advice: string; raw: string } {
+  const pe = e instanceof ProvisionError ? e : provisionError('create', e);
+  return { summary: pe.summary, advice: pe.advice, raw: pe.raw };
 }
 
 // 创建并启动一个微信实例容器。若同名容器已存在则先移除（仅容器，不动卷）。
@@ -250,7 +514,7 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
       throw e;
     }
   } else {
-    await ensureImage();
+    await ensureImage(inst.id);
   }
   if (info) {
     // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
@@ -309,9 +573,13 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
   } else {
     (createOpts as any).MacAddress = mac;
   }
-  const container = await docker.createContainer(createOpts);
+  const container = await docker.createContainer(createOpts).catch((e) => {
+    throw provisionError('create', e);
+  });
   try {
-    await container.start();
+    await container.start().catch((e) => {
+      throw provisionError('start', e);
+    });
     appendInstanceLog(inst.id, '容器已启动');
     // 容器重建后恢复持久化的字体配置 / xsettingsd
     restoreFontFromVolume(inst).catch(() => {});
@@ -600,7 +868,11 @@ async function execCreate(c: any, opts: any): Promise<any> {
 
 // 在实例容器内执行命令，返回 stdout；若命令失败，把 stderr 透出给调用方。
 async function execCapture(inst: Instance, cmd: string[], user = 'abc', timeoutMs = 0): Promise<string> {
-  const c = docker.getContainer(inst.containerName);
+  return execCaptureIn(docker.getContainer(inst.containerName), cmd, user, timeoutMs);
+}
+
+// 同上，在任意容器里执行（整卷恢复要在临时辅助容器里执行）
+async function execCaptureIn(c: any, cmd: string[], user: string, timeoutMs = 0): Promise<string> {
   const exec = await execCreate(c, { Cmd: cmd, AttachStdout: true, AttachStderr: true, Tty: false, User: user });
   const stream = await exec.start({ hijack: true, stdin: false });
   return await new Promise<string>((resolve, reject) => {
@@ -694,44 +966,103 @@ export async function wechatStatus(inst: Instance): Promise<WechatStatus> {
   }
 }
 
-// 拉取微信镜像（首次部署/更新镜像用）。返回拉取日志的最后状态。
-export async function pullImage(onProgress?: (line: any) => void): Promise<void> {
-  // 无进度超时：NAS 直连 docker.io 常卡死（拉取流僵住、永不结束），旧版会让"创建实例"请求无限 hang，
-  // 前端一直转圈、还删不掉（issue #99）。这里只要 N 分钟内没有任何进度就中止拉取，让创建带清晰错误快速失败、
-  // 用户可重试/删除。默认 5 分钟，WOC_PULL_STALL_MIN 可调。
-  const STALL_MS = 1000 * 60 * Math.max(2, Number(process.env.WOC_PULL_STALL_MIN) || 5);
+// 拉取微信镜像（并发合并 + 进度追踪 + Docker 29 containerd 停滞检测修复，移植上游 1f04426）。
+let pullInFlight: Promise<void> | null = null;
+export function pullImage(onProgress?: (line: any) => void): Promise<void> {
+  if (pullInFlight) return pullInFlight;
+  pullInFlight = doPullImage(onProgress).finally(() => {
+    pullInFlight = null;
+    pullState = null;
+  });
+  return pullInFlight;
+}
+
+let pullState: { image: string; startedAt: number; layers: Map<string, { cur: number; total: number }> } | null = null;
+export function imagePullProgress(): { image: string; startedAt: number; downloadedMB: number; totalMB: number } | null {
+  if (!pullState) return null;
+  let cur = 0;
+  let total = 0;
+  for (const l of pullState.layers.values()) {
+    cur += l.cur;
+    total += l.total;
+  }
+  const mb = (b: number) => Math.round(b / 1048576);
+  return { image: pullState.image, startedAt: pullState.startedAt, downloadedMB: mb(cur), totalMB: mb(total) };
+}
+function trackPullEvent(ev: any): void {
+  if (!pullState || typeof ev?.id !== 'string') return;
+  const pd = ev.progressDetail || {};
+  const layer = pullState.layers.get(ev.id);
+  if (ev.status === 'Downloading' && Number(pd.total) > 0) {
+    pullState.layers.set(ev.id, { cur: Number(pd.current) || 0, total: Number(pd.total) });
+  } else if (layer && /^(Download complete|Verifying Checksum|Extracting|Pull complete)/.test(String(ev.status || ''))) {
+    layer.cur = layer.total;
+  }
+}
+
+const PULL_STALL_MS = 1000 * 60 * Math.max(2, Number(process.env.WOC_PULL_STALL_MIN) || 5);
+
+async function doPullImage(onProgress?: (line: any) => void): Promise<void> {
+  pullState = { image: WECHAT_IMAGE, startedAt: Date.now(), layers: new Map() };
   return await new Promise((resolve, reject) => {
-    docker.pull(WECHAT_IMAGE, (err: any, stream: NodeJS.ReadableStream) => {
-      if (err) return reject(err);
-      let done = false;
-      let timer: ReturnType<typeof setTimeout>;
-      const finish = (e: any) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        e ? reject(e) : resolve();
-      };
-      const arm = () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          try {
-            (stream as any).destroy?.();
-          } catch {
-            /* ignore */
-          }
-          finish(new Error(`拉取镜像 ${Math.round(STALL_MS / 60000)} 分钟无进度，判定网络卡死并中止（建议配置国内镜像源或预拉取，详见 README）`));
-        }, STALL_MS);
-      };
-      arm();
-      docker.modem.followProgress(
-        stream,
-        (e: any) => finish(e),
-        (ev: any) => {
-          arm(); // 每有进度就重置超时
-          onProgress?.(ev);
-        },
-      );
-    });
+    const ac = new AbortController();
+    let stream: any = null;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const finish = (e: any) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      e ? reject(e) : resolve();
+    };
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        ac.abort();
+        try {
+          stream?.destroy?.();
+        } catch {
+          /* ignore */
+        }
+        finish(
+          Object.assign(new Error(`拉取镜像 ${Math.round(PULL_STALL_MS / 60000)} 分钟无进度，判定网络卡死并中止（建议配置国内镜像源或预拉取，详见 README）`), {
+            stalled: true,
+          }),
+        );
+      }, PULL_STALL_MS);
+      timer.unref?.();
+    };
+    // 发出请求即开始计时（防止守护进程拿不到清单时回调永不来）；并用 abortSignal 取消拉取。
+    arm();
+    try {
+      docker.pull(WECHAT_IMAGE, { abortSignal: ac.signal }, (err: any, s?: NodeJS.ReadableStream) => {
+        if (done) {
+          (s as any)?.destroy?.();
+          return;
+        }
+        if (err || !s) return finish(err || new Error('Docker 没有返回拉取进度'));
+        stream = s;
+        arm();
+        // 只有某层的状态或已下载字节数真的变化才算进展（修复 Docker 29 containerd 僵住仍高频重发相同 Downloading 事件）。
+        const lastByLayer = new Map<string, string>();
+        docker.modem.followProgress(
+          s,
+          (e: any) => finish(e),
+          (ev: any) => {
+            const id = String(ev?.id ?? '');
+            const key = `${ev?.status ?? ''}|${ev?.progressDetail?.current ?? ''}`;
+            if (lastByLayer.get(id) !== key) {
+              lastByLayer.set(id, key);
+              arm();
+            }
+            trackPullEvent(ev);
+            onProgress?.(ev);
+          },
+        );
+      });
+    } catch (e) {
+      finish(e);
+    }
   });
 }
 
@@ -744,6 +1075,109 @@ const TRANSFER_DIR = '/config/Desktop';
 // 多文件 tar.gz（内存构建；诊断包通常仅数 MB）。
 function buildTarGz(entries: { name: string; content: string | Buffer }[]): Buffer {
   return zlib.gzipSync(tarArchive(entries.map((e) => tarEntry(e.name, Buffer.isBuffer(e.content) ? e.content : Buffer.from(e.content, 'utf8')))));
+}
+
+// ---------- 诊断包：内置浏览器崩溃定位（移植上游 34abb08，#166） ----------
+const CRASH_DIRS = ['/config/.xwechat/crashinfo'];
+const CRASH_LIST_MAX = 20;
+const CRASH_PARSE_MAX = 5;
+const CRASH_READ_CAP = 16 * 1024 * 1024;
+
+const RUNTIME_SCRIPT = String.raw`
+echo '[/dev/shm]'
+df -kP /dev/shm 2>/dev/null | awk 'NR==2{printf "容量 %.0f MiB · 已用 %.0f MiB · 剩余 %.0f MiB（%s）\n",$2/1024,$3/1024,$4/1024,$5}'
+echo "文件数: $(find /dev/shm -xdev -mindepth 1 2>/dev/null | wc -l)"
+echo
+echo '[cgroup 限制]'
+cg=/sys/fs/cgroup
+if [ -f $cg/cgroup.controllers ]; then
+  for f in memory.max memory.current memory.peak memory.swap.max pids.max pids.current; do [ -r $cg/$f ] && echo "$f = $(cat $cg/$f)"; done
+  for f in memory.events pids.events; do [ -r $cg/$f ] && echo "$f: $(tr '\n' ' ' < $cg/$f)"; done
+else
+  for f in memory/memory.limit_in_bytes memory/memory.usage_in_bytes memory/memory.max_usage_in_bytes memory/memory.failcnt pids/pids.max pids/pids.current; do [ -r $cg/$f ] && echo "$f = $(cat $cg/$f)"; done
+fi
+echo "ulimit: -v $(ulimit -v) · -n $(ulimit -n) · -u $(ulimit -u) · -s $(ulimit -s)"
+echo
+echo '[CPU 级别（实例里 glibc 判定）]'
+lv=$(for l in /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1; do [ -x "$l" ] && "$l" --help 2>/dev/null | grep -E '^[[:space:]]+x86-64-v[0-9]'; done \
+  | sed -E 's/^[[:space:]]*(x86-64-v[0-9])[[:space:]]*\(supported.*/\1 支持/; t; s/^[[:space:]]*(x86-64-v[0-9]).*/\1 不支持/' | tr '\n' ' ')
+[ -n "$lv" ] && echo "$lv" || echo '（无 x86-64 级别信息：非 x86，或 glibc 过旧）'
+echo
+echo '[微信]'
+[ -f /config/wechat/.woc-version ] && echo "版本: $(cat /config/wechat/.woc-version)"
+x=/config/wechat/opt/wechat/RadiumWMPF/runtime/WeChatAppEx
+[ -f "$x" ] && echo "内置浏览器内核: $(head -c 67108864 "$x" | grep -a -o -m1 'Chrome/[0-9][0-9.]*' | head -n1)"
+echo '内置浏览器进程（WeChatAppEx，按 --type 分组）:'
+for p in /proc/[0-9]*; do
+  e=$(readlink "$p/exe" 2>/dev/null) || continue
+  case "$e" in */WeChatAppEx*) ;; *) continue ;; esac
+  t=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | sed -n 's/^--type=//p' | head -n1)
+  [ -n "$t" ] || t=browser
+  echo "$t|$(awk '/^VmRSS/{print $2}' "$p/status" 2>/dev/null)|$e"
+done | awk -F'|' '{c++; n[$1]++; r[$1]+=$2; x[$3]=1} END {if (!c) print "  （未运行）"; for (k in n) printf "  %s × %d · RSS 合计 %d MiB\n", k, n[k], r[k]/1024; for (e in x) print "  可执行文件: " e}'
+true
+`;
+
+async function describeInstanceRuntime(inst: Instance): Promise<string> {
+  const out = (await execCapture(inst, ['bash', '-c', RUNTIME_SCRIPT])).trimEnd();
+  return out.replace(/wxid_[A-Za-z0-9_-]+/g, 'wxid_***');
+}
+
+async function readInstanceFileHead(inst: Instance, absPath: string, max: number): Promise<{ buf: Buffer; size: number }> {
+  const { size, stream } = await streamRegularFile(inst, absPath);
+  const parts: Buffer[] = [];
+  let got = 0;
+  await new Promise<void>((resolve, reject) => {
+    stream.on('data', (b: Buffer) => {
+      if (got >= max) return;
+      const take = b.subarray(0, max - got);
+      parts.push(take);
+      got += take.length;
+      if (got >= max) {
+        (stream as any).destroy?.();
+        resolve();
+      }
+    });
+    stream.on('end', resolve);
+    stream.on('close', resolve);
+    stream.on('error', reject);
+  });
+  return { buf: Buffer.concat(parts), size };
+}
+
+async function describeCrashDumps(inst: Instance): Promise<string> {
+  const script = String.raw`now=$(date +%s); find "$@" -type f -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -rn | awk -F'\t' -v now="$now" -v max=${CRASH_LIST_MAX} '
+    { n++; b += $2; if ($3 ~ /\.dmp$/) { d++; db += $2; if (now - $1 < 86400) d24++; if (d <= max) printf "D\t%d\t%s\t%s\n", $1, $2, $3 } }
+    END { printf "T\t%d\t%d\t%d\t%d\t%d\n", n, b, d, db, d24 }'`;
+  const raw = await execCapture(inst, ['bash', '-c', script, 'bash', ...CRASH_DIRS], 'root');
+  const mib = (n: number) => (n < 1048576 ? `${Math.ceil(n / 1024)} KiB` : `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0)} MiB`);
+  const dumps: { mtime: number; size: number; path: string }[] = [];
+  let total = [0, 0, 0, 0, 0];
+  for (const line of raw.split('\n')) {
+    const f = line.split('\t');
+    if (f[0] === 'T') total = f.slice(1).map((v) => Number(v) || 0);
+    else if (f[0] === 'D' && f.length >= 4) dumps.push({ mtime: Number(f[1]) || 0, size: Number(f[2]) || 0, path: f.slice(3).join('\t') });
+  }
+  const [nFiles, nBytes, nDumps, dumpBytes, d24] = total;
+  if (!nFiles) return '（没有崩溃转储：内置浏览器未崩溃过，或转储已被实例启动时的 1 天清理删掉——复现一次崩溃后马上导出）';
+  let s = `共 ${nFiles} 个文件 / ${mib(nBytes)}；其中转储(.dmp) ${nDumps} 个 / ${mib(dumpBytes)}，最近 24 小时内 ${d24} 个\n`;
+  s += '（只给摘要，不含转储本体与任何内存内容；崩溃处指令字节只在地址落在已加载模块里时给出，那是公开二进制本身的字节）\n';
+  for (let i = 0; i < dumps.length; i++) {
+    const d = dumps[i];
+    const dir = CRASH_DIRS.find((x) => d.path.startsWith(x + '/'));
+    const rel = dir ? d.path.slice(dir.length + 1) : d.path.split('/').pop() || '';
+    const shown = rel.replace(/([0-9a-f]{8})[0-9a-f-]{20,}(\.dmp)$/i, '$1…$2');
+    s += `[${i + 1}] ${new Date(d.mtime * 1000).toISOString().replace('.000Z', 'Z')} 写入 · ${mib(d.size)} · ${shown}\n`;
+    if (i >= CRASH_PARSE_MAX) continue;
+    try {
+      const { buf, size } = await readInstanceFileHead(inst, d.path, CRASH_READ_CAP);
+      for (const l of summarizeMinidump(buf, size > buf.length)) s += `    ${l}\n`;
+    } catch (e: any) {
+      s += `    解析失败：${e?.message || e}\n`;
+    }
+  }
+  if (nDumps > dumps.length) s += `……另有 ${nDumps - dumps.length} 份更早的转储未列出\n`;
+  return s.trimEnd();
 }
 
 // 汇总诊断包：系统信息 + 面板全局日志 + 每个实例（容器状态 + 持久日志 + 实时日志）+ 全部 woc-* 容器清单。
@@ -760,12 +1194,14 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
       `时间范围: 最近 ${meta.range || '24h'}`,
       '',
       '内容：',
-      '  system.txt        系统/Docker/镜像信息',
+      '  system.txt        系统/Docker/镜像信息 + 宿主 CPU 型号与指令集 + 内核内存策略',
       '  panel.log         面板全局运维日志（创建/删除/升级/启停/镜像拉取/错误）',
       '  containers.txt    所有 woc-* 容器清单（含残留/未登记）',
-      '  instances/<id>.log 每个实例：容器状态 + 持久日志 + 实时容器日志',
+      '  instances/<id>.log 每个实例：容器状态与实际运行参数 + 持久日志 + 桌面服务（nginx/KasmVNC）',
+      '                    + 运行资源（/dev/shm、cgroup 限制、微信与内置浏览器版本）+ 崩溃转储摘要 + 安装与实时容器日志',
       '',
       '把本压缩包发给维护者即可协助排查（不含密码/密钥等敏感信息）。',
+      '崩溃转储只给摘要（信号、崩溃模块与偏移、崩溃处指令字节），不含转储文件本身，也不含任何内存/聊天内容。',
     ].join('\n'),
   });
 
@@ -791,6 +1227,14 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
   } catch (e: any) {
     sys += `Docker info: 获取失败 ${e?.message || e}\n`;
   }
+  // 宿主 CPU 与内核内存策略（#166：内置浏览器 SIGILL 诊断）
+  sys += '\n宿主 CPU（/proc/cpuinfo）:\n';
+  try {
+    sys += describeHostCpu(readFileSync('/proc/cpuinfo', 'utf8'));
+  } catch (e: any) {
+    sys += `读取失败 ${e?.message || e}\n`;
+  }
+  sys += describeHostMemPolicy();
   try {
     const img: any = await docker.getImage(WECHAT_IMAGE).inspect();
     sys += `\n实例镜像 ${WECHAT_IMAGE}: ${String(img.Id).slice(0, 19)} · 创建 ${img.Created}\n`;
@@ -801,7 +1245,8 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
   // 在小内存 Ubuntu server 上尤其常见，表现为黑屏/502/反复重启）。
   sys += `\n面板实例配置: SHM=${(SHM_SIZE / 1073741824).toFixed(0)}GiB`;
   sys += ` · docker硬内存上限=${INSTANCE_MEM > 0 ? (INSTANCE_MEM / 1073741824).toFixed(1) + 'GiB' : '未设(不限，靠宿主 OOM 兜底)'}`;
-  sys += ` · GPU=${ENABLE_GPU ? '开' : '关(软件渲染)'}\n`;
+  sys += ` · GPU=${ENABLE_GPU ? '开' : '关(软件渲染)'}`;
+  sys += ` · 实例 nginx 仅 IPv4=${NO_IPV6 ? '是' : '否'}${process.env.WOC_DISABLE_IPV6 ? '（WOC_DISABLE_IPV6 强制）' : ''}\n`;
   sys += `内存自愈阈值(MiB): soft=${process.env.WOC_INSTANCE_MEM_SOFT_MB || '1500'} · hard=${process.env.WOC_INSTANCE_MEM_HARD_MB || '2500'}\n`;
   sys += `\n实例数: ${instances.length}\n`;
   entries.push({ name: 'system.txt', content: sys });
@@ -827,11 +1272,42 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
           /* stats 偶发不可用，忽略 */
         }
       }
-      c += `镜像: ${String(info.Image).slice(0, 19)} · 健康: ${s.Health?.Status ?? 'n/a'}\n\n`;
+      c += `镜像: ${String(info.Image).slice(0, 19)} · 健康: ${s.Health?.Status ?? 'n/a'}\n`;
+      const hc = info.HostConfig || {};
+      const gib = (n: number) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)}GiB` : `${Math.round(n / 1048576)}MiB`);
+      c += `运行参数: shm=${hc.ShmSize ? gib(hc.ShmSize) : '默认(64MiB)'} · 安全选项=${(hc.SecurityOpt || []).join(',') || '默认'}`;
+      c += ` · AppArmor=${info.AppArmorProfile || '无'} · 特权=${hc.Privileged ? '是' : '否'} · IPC=${hc.IpcMode || '?'}`;
+      c += ` · 内存上限=${hc.Memory ? gib(hc.Memory) : '不限'} · pids上限=${hc.PidsLimit && hc.PidsLimit > 0 ? hc.PidsLimit : '不限'}\n`;
+      const devs = (hc.Devices || []).map((d: any) => d.PathOnHost).filter(Boolean);
+      c += `设备: ${devs.join(', ') || '无'}${hc.CapAdd?.length ? ` · CapAdd=${hc.CapAdd.join(',')}` : ''}\n\n`;
     } catch (e: any) {
       c += `===== 容器状态 =====\n无法读取（容器可能未创建/已删除）：${e?.message || e}\n\n`;
     }
     c += `===== 持久化日志（最近 ${meta.range || '24h'}） =====\n${filterSince(readInstanceLog(inst.id), sinceMs) || '（无）'}\n\n`;
+    // 桌面服务（移植上游 7fe07f3）：3000/6901 监听 + nginx error.log 尾 30 行
+    try {
+      const desk = (
+        await execCapture(inst, [
+          'sh',
+          '-c',
+          "echo '[监听端口]'; ss -ltn 2>/dev/null | grep -E ':(3000|6901) ' || echo '（3000/6901 均未监听）';" +
+            " echo; echo '[nginx error.log 尾 30 行]'; tail -n 30 /var/log/nginx/error.log 2>/dev/null || true",
+        ], 'root')
+      ).trimEnd();
+      c += `===== 桌面服务（nginx / KasmVNC） =====\n${desk}\n\n`;
+    } catch (e: any) {
+      c += `===== 桌面服务（nginx / KasmVNC） =====\n获取失败（容器可能未运行）：${e?.message || e}\n\n`;
+    }
+    try {
+      c += `===== 运行资源（/dev/shm、cgroup 限制、微信版本、内置浏览器进程） =====\n${await describeInstanceRuntime(inst)}\n\n`;
+    } catch (e: any) {
+      c += `===== 运行资源 =====\n获取失败（容器可能未运行）：${e?.message || e}\n\n`;
+    }
+    try {
+      c += `===== 崩溃转储（${CRASH_DIRS.join(' ')}） =====\n${await describeCrashDumps(inst)}\n\n`;
+    } catch (e: any) {
+      c += `===== 崩溃转储 =====\n获取失败（容器可能未运行）：${e?.message || e}\n\n`;
+    }
     try {
       c += `===== 本次容器日志（实时 tail 300） =====\n${(await instanceLogs(inst, 300)).trimEnd() || '（无）'}\n`;
     } catch (e: any) {
@@ -892,7 +1368,10 @@ const UPLOAD_TMP_DIR = '/config/.woc-upload';
 
 // putArchive 的响应体是空的，读掉以释放连接
 async function putArchiveStream(inst: Instance, tar: NodeJS.ReadableStream, path: string): Promise<void> {
-  const res: any = await docker.getContainer(inst.containerName).putArchive(tar, { path });
+  await putArchiveTo(docker.getContainer(inst.containerName), tar, path);
+}
+async function putArchiveTo(c: any, tar: NodeJS.ReadableStream, path: string): Promise<void> {
+  const res: any = await c.putArchive(tar, { path });
   if (res && typeof res.resume === 'function') res.resume();
 }
 
@@ -923,6 +1402,8 @@ function friendlyWriteError(e: any): Error {
   if (/is not running|container .* is restarting/i.test(msg)) return new Error('实例未运行，请先启动实例');
   if (/cannot overwrite directory|Is a directory/i.test(msg)) return new Error('目标位置已有同名文件夹');
   if (/File name too long/i.test(msg)) return new Error('文件名太长');
+  // 解包时某个路径建不出来（比如包里的链接指向不存在的位置），docker 报的是这句，看不出原因
+  if (/Could not find the file/i.test(msg)) return new Error('包里有写不进去的路径（比如链接指向了不存在的位置），写到一半中断了');
   return e instanceof Error ? e : new Error(msg);
 }
 
@@ -1087,15 +1568,47 @@ timeout 5 xclip -selection clipboard -t image/png -o 2>/dev/null | head -c 67108
   return content;
 }
 
+// 该实例的 KasmVNC 是否已不再去取 image/png 剪贴板（即大 PNG 不会卡死，移植上游 82f86d9）。
+// 直接看正在跑的 Xvnc / Xkasmvnc 启动参数，按「容器 id + 启动时间」缓存——升级实例 / 重启都会换掉它们。
+// 判断不了（容器没起、进程不在、exec 失败）一律按「没修复」处理：最坏只是多压缩一次，绝不会因此卡死应用。
+const largePngSafeCache = new Map<string, boolean>();
+export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> {
+  try {
+    const info: any = await docker.getContainer(inst.containerName).inspect();
+    const key = `${info.Id}@${info.State?.StartedAt}`;
+    const hit = largePngSafeCache.get(key);
+    if (hit !== undefined) return hit;
+    const out = await execCapture(
+      inst,
+      ['sh', '-c', 'p=$(pgrep -x Xvnc | head -1); [ -n "$p" ] || p=$(pgrep -x Xkasmvnc | head -1); [ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline'],
+      'abc',
+      5000,
+    );
+    const m = out.match(/-DLP_ClipTypes\s+(\S+)/);
+    const safe = !!m && !m[1].split(',').includes('image/png');
+    if (out.trim()) {
+      if (largePngSafeCache.size > 200) largePngSafeCache.clear();
+      largePngSafeCache.set(key, safe);
+    }
+    return safe;
+  } catch {
+    return false;
+  }
+}
+
 // Image API never retries a possibly dispatched Ctrl+V.
 export async function pasteImageInInstance(
   inst: Instance,
   mime: string,
   content: Buffer,
-  opts: { lockHeld?: boolean } = {},
+  opts: { lockHeld?: boolean; allowLargePng?: boolean } = {},
 ): Promise<void> {
   requireSupportedApp(inst);
   validatePasteImage(mime, content);
+  if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX) {
+    const allowLarge = opts.allowLargePng ?? (await instanceAcceptsLargePng(inst));
+    if (!allowLarge) throw new PasteError(PASTE_IMAGE_PNG_TOO_BIG, 413, 'not-started', 'png_too_big');
+  }
   const run = async (): Promise<void> => {
     let dir = '';
     try {
@@ -1108,7 +1621,10 @@ export async function pasteImageInInstance(
     }
     try {
       await execCapture(inst, ['bash', '-c', IMAGE_PASTE_SCRIPT, 'woc-image-paste', mime, dir + '/image'], 'abc', 55000);
-    } catch {
+    } catch (e: any) {
+      if (/容器剪贴板没有响应/.test(e?.message || '')) {
+        throw new PasteError('容器剪贴板没有响应，已放弃这次粘贴（图片可能太大，请改用「文件」发送）', 503, 'not-started', 'clipboard_stuck');
+      }
       throw new PasteError('图片粘贴结果未知，请检查输入框；不会自动重试，可改用上传为文件', 502, 'unknown');
     } finally {
       await execCapture(inst, ['rm', '-f', '--', dir + '/image'], 'abc', 5000).catch(() => {});
@@ -1438,10 +1954,12 @@ export async function volBackupStream(inst: Instance): Promise<NodeJS.ReadableSt
   return tar.pipe(gzip);
 }
 
-// 整卷恢复：仅适用于本系统导出的备份（条目前缀 config/），解到容器根 → 落回 /config。
-// 写之前先停掉实例、写完再启动（原本在运行的话）：此前在微信运行时直接覆盖它正开着的数据库文件，
-// 容易把聊天库写坏，而且界面上只是提示「恢复后请重启」。停止期间 docker 照样能往卷里写（docker cp 同理）。
-// 与重启 / 升级 / 自愈共用同一把生命周期锁，恢复中途不会被别的操作把容器拉起来。
+// 整卷恢复：仅适用于本系统导出的备份（条目前缀 config/），解到容器根 → 落回 /config（移植上游 d3f0eee）。
+// 是「还原」而不是「覆盖」：先把 /config 现有的内容挪进卷里的 .woc-restore-old-<时间>（同一个卷，只是改名，
+// 不多占空间），写完备份再删掉；写入失败就清掉写了一半的数据、把它挪回来。
+// 写之前先停掉实例、写完再启动（原本在运行的话）。实例停着时 exec 不进去，挪文件、写备份都在临时辅助容器里做
+// （--volumes-from 实例，不联网）。与重启 / 升级 / 自愈共用同一把生命周期锁。
+const RESTORE_OLD_PREFIX = '.woc-restore-old-';
 export async function volRestoreArchive(
   inst: Instance,
   archivePath: string,
@@ -1452,26 +1970,33 @@ export async function volRestoreArchive(
     const c = docker.getContainer(inst.containerName);
     const state: any = await c.inspect().catch(() => null);
     if (!state) throw new Error('实例容器不存在：请先在卡片上启动一次实例，再恢复');
-    const wasRunning = !!state.State?.Running;
-    if (wasRunning) {
-      onStage('停止实例');
-      try {
-        await c.stop({ t: 10 } as any);
-      } catch (e: any) {
-        if (e?.statusCode !== 304) throw e; // 304 = 已经停了
-      }
-      appendInstanceLog(inst.id, '整卷恢复：已停止实例，开始写入备份');
-    }
-    const tar = openTarStream(archivePath, info.gzip);
+    const helper = await startRestoreHelper(inst, state.Image);
+    let wasRunning = false;
     try {
-      onStage('写入数据');
-      await putArchiveStream(inst, tar, '/');
-      appendInstanceLog(inst.id, '整卷恢复：备份已写入');
-    } catch (e) {
-      appendInstanceLog(inst.id, `整卷恢复失败：${(e as any)?.message || e}`);
-      throw friendlyWriteError(e);
+      // 旧数据要等备份写完才删，这段时间新旧两份同时在盘上。先查空间再停实例：不够就不必白停一次
+      onStage('检查空间');
+      const df = await execCaptureIn(helper, ['df', '-Pk', VOL_ROOT], '0').catch(() => '');
+      const freeKb = Number(df.trim().split('\n').pop()?.trim().split(/\s+/)[3]);
+      const need = info.bytes + 64 * 1024 ** 2; // 备份解开的大小，加一点余量
+      if (Number.isFinite(freeKb) && need > freeKb * 1024) {
+        throw Object.assign(
+          new Error(`实例数据盘空间不足：恢复时现有数据要等备份写完才删，需要约 ${fmtBytes(need)} 空闲，只剩 ${fmtBytes(freeKb * 1024)}`),
+          { statusCode: 507 },
+        );
+      }
+      if (state.State?.Running) {
+        onStage('停止实例');
+        try {
+          await c.stop({ t: STOP_GRACE_SEC } as any);
+        } catch (e: any) {
+          if (e?.statusCode !== 304) throw e; // 304 = 已经停了
+        }
+        wasRunning = true;
+        appendInstanceLog(inst.id, '整卷恢复：已停止实例');
+      }
+      await restoreInHelper(inst, helper, archivePath, info, onStage);
     } finally {
-      tar.destroy();
+      await helper.remove({ force: true }).catch(() => {});
       if (wasRunning) {
         onStage('启动实例');
         await c.start().catch((e: any) => {
@@ -1480,6 +2005,165 @@ export async function volRestoreArchive(
       }
     }
   });
+}
+
+// 恢复用的辅助容器：实例自己的镜像（本地一定有），什么都不跑、不联网，只挂实例的数据卷
+async function startRestoreHelper(inst: Instance, image: string): Promise<any> {
+  const name = `woc-restore-${inst.id}`;
+  await docker.getContainer(name).remove({ force: true }).catch(() => {}); // 上次面板中途退出留下的
+  const h = await docker.createContainer({
+    name,
+    Image: image,
+    Entrypoint: ['sleep'],
+    Cmd: ['infinity'],
+    User: '0',
+    Labels: { 'woc.helper': 'restore' },
+    HostConfig: { VolumesFrom: [inst.containerName], NetworkMode: 'none' },
+  } as any);
+  try {
+    await h.start();
+  } catch (e) {
+    await h.remove({ force: true }).catch(() => {});
+    throw e;
+  }
+  return h;
+}
+
+// 在辅助容器里执行的几步（$1 = 旧数据目录名）。之前恢复中断留下的 .woc-restore-old-* 一律不碰
+const SH_MOVE_ASIDE = `set -e; cd ${VOL_ROOT}; mkdir -p -- "$1"; find . -mindepth 1 -maxdepth 1 ! -name '${RESTORE_OLD_PREFIX}*' -exec mv -t "$1" -- {} +`;
+// 把旧数据挪回 /config；$2=1 时先清掉写了一半的新数据
+const SH_MOVE_BACK = `set -e; cd ${VOL_ROOT}; [ -d "$1" ] || exit 0
+  if [ "$2" = 1 ]; then find . -mindepth 1 -maxdepth 1 ! -name '${RESTORE_OLD_PREFIX}*' -exec rm -rf -- {} +; fi
+  find "$1" -mindepth 1 -maxdepth 1 -exec mv -t . -- {} +
+  rmdir -- "$1"`;
+// 写完之后删旧数据。备份里没有设备标识（早期的备份）就沿用原来的：不然启动时会生成新的 machine-id，在微信看来像换了台设备
+const SH_FINISH = `cd ${VOL_ROOT}
+  if [ ! -e .woc-machine-id ] && [ -e "$1/.woc-machine-id" ]; then mv -- "$1/.woc-machine-id" . && echo kept; fi
+  rm -rf -- "$1"`;
+
+// 恢复进行到哪一步记在面板数据目录里。面板在恢复途中被重启时，下次启动先按它收尾再拉起实例。
+type RestorePhase = 'moving' | 'writing' | 'cleanup';
+const RESTORE_JOURNAL = `${dirname(process.env.PANEL_DATA || '/data/panel/accounts.json')}/restore-journal.json`;
+function readRestoreJournal(): Record<string, { old: string; phase: RestorePhase }> {
+  try {
+    return JSON.parse(readFileSync(RESTORE_JOURNAL, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+function setRestorePhase(instId: string, entry: { old: string; phase: RestorePhase } | null): void {
+  const j = readRestoreJournal();
+  if (entry) j[instId] = entry;
+  else delete j[instId];
+  try {
+    if (!Object.keys(j).length) {
+      rmSync(RESTORE_JOURNAL, { force: true });
+      return;
+    }
+    writeFileSync(`${RESTORE_JOURNAL}.tmp`, JSON.stringify(j));
+    renameSync(`${RESTORE_JOURNAL}.tmp`, RESTORE_JOURNAL);
+  } catch {
+    /* 记不下来不影响这次恢复本身，只是中途被打断时没法自动收尾 */
+  }
+}
+
+async function restoreInHelper(
+  inst: Instance,
+  h: any,
+  archivePath: string,
+  info: { gzip: boolean; bytes: number },
+  onStage: (stage: string) => void,
+): Promise<void> {
+  const sh = (script: string, ...args: string[]) => execCaptureIn(h, ['sh', '-c', script, 'sh', ...args], '0');
+  const old = RESTORE_OLD_PREFIX + new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+  const rollback = async (clean: boolean, cause: any): Promise<never> => {
+    const fe: any = friendlyWriteError(cause);
+    const why = fe.message;
+    onStage('恢复失败，正在挪回原来的数据');
+    try {
+      await sh(SH_MOVE_BACK, old, clean ? '1' : '0');
+    } catch (e: any) {
+      setRestorePhase(inst.id, null); // 交给人工处理，面板重启时不要再自动动它
+      appendInstanceLog(inst.id, `整卷恢复失败（${why}），原来的数据没能自动挪回，还在 /config/${old}：${e?.message || e}`);
+      throw Object.assign(new Error(`恢复失败：${why}。原来的数据没能自动挪回，还在数据卷的 ${old} 目录里，可以在「数据卷」里把里面的内容移回根目录`), {
+        statusCode: fe.statusCode,
+      });
+    }
+    setRestorePhase(inst.id, null);
+    appendInstanceLog(inst.id, `整卷恢复失败（${why}），已挪回原来的数据`);
+    throw Object.assign(new Error(`恢复失败：${why}。已还原成恢复前的数据`), { statusCode: fe.statusCode });
+  };
+
+  onStage('挪开现有数据');
+  setRestorePhase(inst.id, { old, phase: 'moving' });
+  try {
+    await sh(SH_MOVE_ASIDE, old);
+  } catch (e) {
+    await rollback(false, e);
+  }
+  appendInstanceLog(inst.id, `整卷恢复：原来的数据已挪到 /config/${old}，开始写入备份`);
+  onStage('写入数据');
+  setRestorePhase(inst.id, { old, phase: 'writing' });
+  const tar = openTarStream(archivePath, info.gzip);
+  try {
+    await putArchiveTo(h, tar, '/');
+  } catch (e) {
+    tar.destroy();
+    await rollback(true, e);
+  }
+  tar.destroy();
+  onStage('清理旧数据');
+  setRestorePhase(inst.id, { old, phase: 'cleanup' });
+  const kept = await sh(SH_FINISH, old).catch((e: any) => {
+    appendInstanceLog(inst.id, `整卷恢复：备份已写入，但删除旧数据 /config/${old} 失败，可以在「数据卷」里手动删除：${e?.message || e}`);
+    return null;
+  });
+  setRestorePhase(inst.id, null);
+  if (kept !== null) {
+    appendInstanceLog(inst.id, `整卷恢复：备份已写入，原来的数据已删除${kept.includes('kept') ? '（备份里没有设备标识，沿用原来的）' : ''}`);
+  }
+}
+
+// 面板启动时（此刻不可能有恢复在跑、实例还没被拉起）：清掉上次没来得及删的恢复辅助容器，再给被打断的恢复收尾
+export async function recoverInterruptedRestores(instances: Instance[]): Promise<void> {
+  let list: Docker.ContainerInfo[] = [];
+  try {
+    list = await docker.listContainers({ all: true, filters: { label: ['woc.helper=restore'] } });
+  } catch {
+    return;
+  }
+  for (const c of list) await docker.getContainer(c.Id).remove({ force: true }).catch(() => {});
+  for (const [id, e] of Object.entries(readRestoreJournal())) {
+    const inst = instances.find((i) => i.id === id);
+    if (!inst || !e?.old?.startsWith(RESTORE_OLD_PREFIX) || e.old.includes('/')) {
+      setRestorePhase(id, null);
+      continue;
+    }
+    const what = e.phase === 'cleanup' ? '删掉了旧数据，恢复已完成' : '挪回了恢复前的数据';
+    try {
+      const c = docker.getContainer(inst.containerName);
+      const st: any = await c.inspect();
+      if (st.State?.Running) {
+        try {
+          await c.stop({ t: STOP_GRACE_SEC } as any);
+        } catch {
+          /* 已经停了 */
+        }
+      }
+      const h = await startRestoreHelper(inst, st.Image);
+      try {
+        if (e.phase === 'cleanup') await execCaptureIn(h, ['sh', '-c', SH_FINISH, 'sh', e.old], '0');
+        else await execCaptureIn(h, ['sh', '-c', SH_MOVE_BACK, 'sh', e.old, e.phase === 'writing' ? '1' : '0'], '0');
+      } finally {
+        await h.remove({ force: true }).catch(() => {});
+      }
+      appendPanelLog('WARN', `实例「${inst.name}」(id=${id}) 上次整卷恢复被面板重启打断，已${what}`);
+      appendInstanceLog(id, `整卷恢复被面板重启打断，已${what}`);
+    } catch (err: any) {
+      appendPanelLog('ERROR', `实例「${inst.name}」(id=${id}) 上次整卷恢复被面板重启打断，自动收尾失败：${err?.message || err}。恢复前的数据在它数据卷里的 ${e.old} 目录`);
+    }
+    setRestorePhase(id, null);
+  }
 }
 
 // ---------- 桌面壁纸 ----------

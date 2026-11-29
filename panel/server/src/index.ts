@@ -1,4 +1,4 @@
-import { MAX_PASTE_IMAGE_BYTES, PasteError, validatePasteImage } from './image-paste.js';
+import { MAX_PASTE_IMAGE_BYTES, PASTE_IMAGE_PNG_MAX, PASTE_IMAGE_PNG_TOO_BIG, PasteError, validatePasteImage } from './image-paste.js';
 import { createLoginRateLimiter } from './login-rate-limit.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
@@ -7,6 +7,7 @@ import httpProxy from 'http-proxy';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 import {
@@ -32,6 +33,8 @@ import {
   renameInstance,
   setInstanceIcon,
   setInstanceUsers,
+  setInstanceCreateError,
+  requireSupportedApp,
   publicInstance,
   APP_TYPES,
   type AppType,
@@ -40,9 +43,15 @@ import {
 } from './store.js';
 import {
   waitForDocker,
+  recoverInterruptedRestores,
   ensureNetwork,
+  checkInstanceNetworks,
+  watchInstanceNetwork,
+  isFromInstanceNetwork,
   ensureRunning,
   runInstance,
+  describeProvisionError,
+  imagePullProgress,
   stopInstance,
   upgradeInstance,
   removeInstance as removeInstanceContainer,
@@ -64,6 +73,7 @@ import {
   instanceLogs,
   buildDiagnostics,
   pasteImageInInstance,
+  instanceAcceptsLargePng,
   readClipboardImage,
   typeInInstance,
   clearInputInInstance,
@@ -133,6 +143,14 @@ cleanSpoolDir(); // 上次异常退出时没收完 / 没处理完的上传暂存
 
 const app = Fastify({ logger: true, trustProxy: true });
 
+// 实例从不需要访问面板：来自实例专用网络的请求一律拒绝（移植上游 5ba0d20）
+app.addHook('onRequest', async (req, reply) => {
+  if (isFromInstanceNetwork(req.socket.remoteAddress)) {
+    reply.header('connection', 'close').code(403).send({ error: 'forbidden' });
+    return reply;
+  }
+});
+
 // DNS-rebinding gate: reject requests whose Host header is neither a loopback /
 // RFC1918 LAN address nor in PANEL_ALLOWED_HOSTS. Runs before every route so
 // /api/*, /desktop/* and static-file responses are all covered.
@@ -144,8 +162,10 @@ app.addHook('onRequest', async (req, reply) => {
       error: 'Host header not allowed',
       host: parseHost(req.headers.host) || null,
       forwardedHost: req.headers['x-forwarded-host'] || null,
-      hint: '反代部署请把对外域名加入 PANEL_ALLOWED_HOSTS（.env 逗号分隔，支持 *.example.com），改完用 docker compose up -d 重建容器（不是 restart）使其生效',
+      // 要加的是面板收到的 Host：反代把 Host 改写成多段内部域名时不看 X-Forwarded-Host（移植上游 19b0d17）
+      hint: '反代部署请把上面 host 的值（通常就是对外域名）加入 PANEL_ALLOWED_HOSTS（.env 逗号分隔，支持 *.example.com），改完用 docker compose up -d 重建容器（不是 restart）使其生效',
     });
+    return reply;
   }
 });
 
@@ -204,13 +224,45 @@ function requireAdmin(req: FastifyRequest, reply: FastifyReply): User | null {
 // Compose 健康检查不依赖用户会话，仅暴露构建身份与存活状态。
 app.get('/api/health', async () => ({ ok: true, version: CURRENT_VERSION, revision: BUILD_REVISION || null }));
 
+// 显式可信反代白名单（WOC_TRUSTED_PROXIES，逗号/空白分隔 IP 或 CIDR，适配上游 a673dbc）：
+// 默认留空 = 绝不采信 X-Forwarded-For / CF 头（保持 NAS 零信任基线，防局域网与本机伪造绕过限速）；
+// 仅当管理员显式配置了可信反代且 socket 对端命中白名单时，才取 X-Forwarded-For 最右一跳合法 IP。
+const trustedProxyList = (() => {
+  const raw = (process.env.WOC_TRUSTED_PROXIES || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  if (!raw.length) return null;
+  const list = new BlockList();
+  for (const entry of raw) {
+    const [addr, bits] = entry.split('/');
+    const type = isIP(addr) === 6 ? 'ipv6' : isIP(addr) === 4 ? 'ipv4' : null;
+    if (!type) continue;
+    try {
+      if (bits === undefined) list.addAddress(addr, type);
+      else list.addSubnet(addr, Number(bits), type);
+    } catch {
+      /* 忽略配置错误项 */
+    }
+  }
+  return list;
+})();
+
+function loginClientIp(req: FastifyRequest): string {
+  const peer = (req.raw.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  if (!trustedProxyList) return req.raw.socket.remoteAddress || 'unknown';
+  const type = isIP(peer) === 6 ? 'ipv6' : isIP(peer) === 4 ? 'ipv4' : null;
+  if (!type || !trustedProxyList.check(peer, type)) return peer;
+  const xff = req.headers['x-forwarded-for'];
+  const hops = (Array.isArray(xff) ? xff.join(',') : xff || '').split(',').map((s) => s.trim().replace(/^::ffff:/, '')).filter(Boolean);
+  const nearest = hops[hops.length - 1];
+  return nearest && isIP(nearest) > 0 ? nearest : peer;
+}
+
 const loginRateLimiter = createLoginRateLimiter();
 app.post('/api/auth/login', async (req, reply) => {
   const { username, password } = (req.body as any) ?? {};
   if (typeof username !== 'string' || username.length > 256 || typeof password !== 'string' || password.length > 4096) {
     return reply.code(400).send({ error: '登录参数不合法' });
   }
-  const ip = req.raw.socket.remoteAddress || 'unknown'; // never req.ip / XFF / CF headers
+  const ip = loginClientIp(req);
   const retryAfter = loginRateLimiter.check(ip, username);
   if (retryAfter) return reply.header('Retry-After', String(retryAfter)).code(429).send({ error: '登录失败次数过多，请稍后重试' });
   // Verification and counter update are synchronous: concurrent requests cannot
@@ -372,11 +424,50 @@ app.get('/api/instances', async (req, reply) => {
     visible.map(async (pub) => {
       const inst = findInstance(pub.id)!;
       const [runtime, wx] = await Promise.all([instanceRuntime(inst), wechatStatus(inst)]);
-      return { ...pub, runtime, wechat: wx };
+      const provision = provisionView(inst, runtime, u.role === 'admin');
+      return { ...pub, runtime, wechat: wx, ...(provision ? { provision } : {}) };
     }),
   );
   return { instances: out };
 });
+
+// ---------- 创建实例（后台进行，移植上游 1f04426，#129） ----------
+const provisioning = new Map<string, number>();
+const PENDING_CREATE = {
+  summary: '上次创建没有完成（创建途中面板重启了）',
+  advice: '点卡片上的「重试创建」即可，数据不受影响。',
+};
+function startProvision(inst: Instance, what: '创建' | '重试创建'): void {
+  if (provisioning.has(inst.id)) return;
+  provisioning.set(inst.id, Date.now());
+  setInstanceCreateError(inst.id, PENDING_CREATE);
+  appendInstanceLog(inst.id, `开始${what}容器（本地没有实例镜像时会先拉取，首次可能要几分钟）`);
+  void (async () => {
+    try {
+      await runInstance(inst);
+      setInstanceCreateError(inst.id, null);
+      appendPanelLog('INFO', `${what}实例「${inst.name}」(id=${inst.id}) 成功`);
+    } catch (e: any) {
+      const d = describeProvisionError(e);
+      setInstanceCreateError(inst.id, d);
+      appendInstanceLog(inst.id, `${what}失败：${d.summary}\n  怎么办：${d.advice}\n  原始错误：${d.raw}`);
+      appendPanelLog('ERROR', `${what}实例「${inst.name}」(id=${inst.id}) 失败：${d.summary}：${d.raw}`);
+    } finally {
+      provisioning.delete(inst.id);
+    }
+  })();
+}
+function provisionView(inst: Instance, runtime: string, admin: boolean) {
+  const since = provisioning.get(inst.id);
+  if (since) {
+    const pull = imagePullProgress();
+    return pull
+      ? { state: 'creating' as const, since, step: 'pulling' as const, downloadedMB: pull.downloadedMB, totalMB: pull.totalMB }
+      : { state: 'creating' as const, since, step: 'container' as const };
+  }
+  if (!inst.createError || runtime !== 'missing') return null;
+  return { state: 'failed' as const, at: inst.createErrorAt, ...(admin ? { error: inst.createError, hint: inst.createErrorHint } : {}) };
+}
 
 // 用户自助「卡死自愈」：当客户端检测到 VNC 多次干净重连仍连不上（多半是实例 KasmVNC 的 ws 接收器卡死——
 // nginx 仍能serve 静态页让 noVNC 显示"正在连接"，但新 ws 永远 accept 不了，刷新/重启面板都无效、只能重启容器），
@@ -423,8 +514,10 @@ app.post('/api/admin/instances', async (req, reply) => {
   if (!admin) return;
   const { name, reuseVolume, appType } = (req.body as any) ?? {};
   const allowedUserIds = Array.isArray((req.body as any)?.allowedUserIds) ? (req.body as any).allowedUserIds : [];
-  if (!name || String(name).trim().length === 0 || String(name).length > 30) {
-    return reply.code(400).send({ error: '实例名称为 1-30 个字符' });
+  // 名称可留空（自动命名为「微信 1」这类，移植上游 972d0c3）
+  const instName = typeof name === 'string' ? name.trim() : '';
+  if (instName.length > 30) {
+    return reply.code(400).send({ error: '实例名称最多 30 个字符' });
   }
   if (appType !== undefined && !APP_TYPES.includes(appType)) {
     return reply.code(400).send({ error: '不支持的应用类型' });
@@ -441,21 +534,15 @@ app.post('/api/admin/instances', async (req, reply) => {
     }
     reuseVolumeName = reuseVolume;
   }
-  const inst = createInstance(String(name), admin.id, allowedUserIds, reuseVolumeName, type);
+  const inst = createInstance(instName, admin.id, allowedUserIds, reuseVolumeName, type);
   appendPanelLog(
     'INFO',
     `创建实例「${inst.name}」(${type}, id=${inst.id}) by ${admin.username}${reuseVolumeName ? ` · 复用卷 ${reuseVolumeName}` : ''} → 开始创建容器（镜像缺失会自动拉取，首次较慢）`,
   );
   appendInstanceLog(inst.id, `实例创建（${type}）by ${admin.username}`);
-  try {
-    await runInstance(inst);
-  } catch (e: any) {
-    removeInstanceRecord(inst.id); // 容器起不来则回滚登记
-    appendPanelLog('ERROR', `创建实例「${inst.name}」(id=${inst.id}) 失败：${e?.message || e}`);
-    return reply.code(500).send({ error: '创建容器失败：' + (e?.message || e) });
-  }
-  appendPanelLog('INFO', `创建实例「${inst.name}」(id=${inst.id}) 成功`);
-  return { instance: publicInstance(inst) };
+  // 不再同步等容器建好、失败也不再回滚登记（#129）：后台创建，失败时卡片显示原因 + 重试
+  startProvision(inst, '创建');
+  return { instance: publicInstance(inst), started: true };
 });
 
 // 列出"未被任何实例引用的 woc-data-* 数据卷"。删除实例时默认保留卷（聊天记录），但 panel 里
@@ -591,10 +678,15 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
   const purge = (req.query as any)?.purge === '1' || (req.query as any)?.purge === 'true';
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (provisioning.has(id)) {
+    return reply.code(409).send({ error: '实例正在创建，请等它结束后再删除（拉取卡住时几分钟内会自动判定失败）' });
+  }
   appendPanelLog('INFO', `删除实例「${inst.name}」(id=${id})${purge ? ' · 同时清除数据卷' : ' · 保留数据卷'}`);
   await removeInstanceContainer(inst, purge);
   removeInstanceRecord(id);
   controlHolders.delete(id);
+  currentViewers.delete(id);
+  supersededViewers.delete(id);
   return { ok: true };
 });
 
@@ -625,6 +717,17 @@ app.post('/api/admin/instances/:id/start', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  try {
+    requireSupportedApp(inst);
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '不支持的应用类型' });
+  }
+  if (provisioning.has(inst.id)) return { ok: true, started: true };
+  if ((await instanceRuntime(inst)) === 'missing') {
+    appendPanelLog('INFO', `重新创建实例「${inst.name}」(id=${inst.id}) 的容器`);
+    startProvision(inst, '重试创建');
+    return { ok: true, started: true };
+  }
   try {
     await ensureRunning(inst);
     appendPanelLog('INFO', `启动实例「${inst.name}」(id=${inst.id})`);
@@ -773,6 +876,8 @@ app.post('/api/instances/:id/control/beat', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const sup = supersededBy(id, viewerOf(req));
+  if (sup) return reply.code(409).send(supersededBusy(sup));
   const now = Date.now();
   const h = controlHolders.get(id);
   if (!h || now - h.at > CONTROL_TTL || h.userId === u.id) {
@@ -788,9 +893,10 @@ app.get('/api/instances/:id/control', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const superseded = supersededBy(id, viewerOf(req));
   const h = controlHolders.get(id);
-  if (!h || Date.now() - h.at > CONTROL_TTL) return { free: true, mine: false, holder: null };
-  return { free: false, mine: h.userId === u.id, holder: h.username };
+  if (!h || Date.now() - h.at > CONTROL_TTL) return { free: true, mine: false, holder: null, superseded };
+  return { free: false, mine: h.userId === u.id, holder: h.username, superseded };
 });
 
 // 主动接管（"申请控制"）：强制把操作权抢过来。
@@ -799,13 +905,72 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const sup = supersededBy(id, viewerOf(req));
+  if (sup) return reply.code(409).send(supersededBusy(sup));
   controlHolders.set(id, { userId: u.id, username: u.username, at: Date.now() });
   return { mine: true, holder: u.username };
 });
 
-// 操作控制权门禁（移植自上游 4f8c0ec）：输入条/按键/粘贴图片同样受控制权约束；空闲或本人持有时自动续约，
-// 他人持有时返回 409，避免只读方通过输入接口向正在操作的桌面送字。
-function requireControl(id: string, u: User, reply: any, extra?: Record<string, unknown>): boolean {
+// ---------- 单连接：同一实例同一时间只在一处显示（移植上游 3642608） ----------
+// KasmVNC 的编码缓存（EncCache）只在 ≥2 条连接同时在线时启用并存在内存泄漏（kasmtech/KasmVNC#371），
+// 多连接也容易引发双 ws 卡死。新页面连上即接管并断开旧页面；被接管页面的自动重连与输入请求一律 409，
+// 前端显示「已在别处打开 · 在这里继续使用」，避免两边互踢。
+type Viewer = { id: string; userId: string; username: string; sockets: Set<Socket> };
+type Superseded = { by: string; at: number };
+const currentViewers = new Map<string, Viewer>();
+const supersededViewers = new Map<string, Map<string, Superseded>>();
+const VIEWER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const SUPERSEDED_KEEP = 32;
+
+function viewerOf(req: FastifyRequest): string | null {
+  const v = req.headers['x-woc-viewer'] ?? (req.query as any)?.v;
+  const s = Array.isArray(v) ? v[0] : v;
+  return typeof s === 'string' && VIEWER_ID_RE.test(s) ? s : null;
+}
+function supersededBy(instId: string, viewer: string | null): Superseded | null {
+  return (viewer && supersededViewers.get(instId)?.get(viewer)) || null;
+}
+const supersededBusy = (s: Superseded) => ({
+  error: `「${s.by}」已在别处打开这个实例，这个页面不能再操作；要在这里用，请点「在这里继续使用」`,
+  code: 'superseded',
+});
+
+function deviceLabel(ua: string | undefined): string {
+  const s = ua || '';
+  const os = /iPhone/.test(s) ? 'iPhone' : /iPad/.test(s) ? 'iPad' : /Android/.test(s) ? 'Android'
+    : /Macintosh|Mac OS X/.test(s) ? 'Mac' : /Windows/.test(s) ? 'Windows' : /Linux/.test(s) ? 'Linux' : '';
+  const br = /Edg\//.test(s) ? 'Edge' : /Firefox\//.test(s) ? 'Firefox' : /Chrome\//.test(s) ? 'Chrome' : /Safari\//.test(s) ? 'Safari' : '';
+  return [os, br].filter(Boolean).join(' · ') || '另一台设备';
+}
+
+function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket): void {
+  let cur = currentViewers.get(instId);
+  if (!cur || cur.id !== viewer) {
+    if (cur) {
+      let m = supersededViewers.get(instId);
+      if (!m) supersededViewers.set(instId, (m = new Map()));
+      m.set(cur.id, { by: `${u.username}（${device}）`, at: Date.now() });
+      if (m.size > SUPERSEDED_KEEP) m.delete(m.keys().next().value!);
+      for (const s of cur.sockets) s.destroy();
+      appendInstanceLog(instId, `[vnc] ${u.username}（${device}）打开了桌面，接管了 ${cur.username} 的页面（同一实例同一时间只在一处显示）`);
+    }
+    cur = { id: viewer, userId: u.id, username: u.username, sockets: new Set() };
+    currentViewers.set(instId, cur);
+    controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
+  }
+  const c = cur;
+  c.sockets.add(socket);
+  socket.once('close', () => c.sockets.delete(socket));
+}
+
+// 操作控制权门禁（移植自上游 4f8c0ec + 3642608）：输入条/按键/粘贴图片同样受控制权和单连接约束；
+// 已被别处接管的页面一律拒绝，空闲或本人持有时自动续约，他人持有时返回 409。
+function requireControl(id: string, u: User, req: FastifyRequest, reply: any, extra?: Record<string, unknown>): boolean {
+  const sup = supersededBy(id, viewerOf(req));
+  if (sup) {
+    reply.code(409).send({ ...supersededBusy(sup), ...extra });
+    return false;
+  }
   const now = Date.now();
   const h = controlHolders.get(id);
   if (h && now - h.at <= CONTROL_TTL && h.userId !== u.id) {
@@ -822,7 +987,7 @@ app.post('/api/instances/:id/type', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  if (!requireControl(id, u, reply)) return;
+  if (!requireControl(id, u, req, reply)) return;
   const { text, focusChat, send } = (req.body as any) ?? {};
   if (!text || typeof text !== 'string' || text.length > 500) return reply.code(400).send({ error: '文字为空或过长' });
   try {
@@ -852,22 +1017,37 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   uploadRoute(reply);
   const u = requireAuth(req, reply);
   if (!u) return;
-  // octet-stream 不再整体缓冲（见 upload.ts）：先按声明长度拒绝超限，再按上限读入内存
+  // octet-stream 不再整体缓冲（见 upload.ts）：先按全局上限拒绝超限，再按实例能力细分 PNG 上限
   if ((declaredLength(req) ?? 0) > MAX_PASTE_IMAGE_BYTES) return reply.code(413).send({ error: '图片过大', outcome: 'not-started' });
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例', outcome: 'not-started' });
-  if (!requireControl(id, u, reply, { outcome: 'not-started' })) return;
+  if (!requireControl(id, u, req, reply, { outcome: 'not-started' })) return;
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在', outcome: 'not-started' });
-  const mime = (req.query as any)?.type;
+  const mime = String((req.query as any)?.type || '').toLowerCase();
+  // PNG 超过 1MB 会卡死【旧】实例的容器剪贴板（移植上游 4436fe1 / 82f86d9）。已修复的实例（新镜像）放行原图；
+  // 旧实例按声明长度当场拒收并回 code=png_too_big，前端据此压缩后重试。
+  const isPng = mime === 'image/png';
+  const largeOk = isPng && (await instanceAcceptsLargePng(inst));
+  const limit = isPng && !largeOk ? PASTE_IMAGE_PNG_MAX : MAX_PASTE_IMAGE_BYTES;
+  if ((declaredLength(req) ?? 0) > limit) {
+    return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big', outcome: 'not-started' });
+  }
   try {
-    const body = await readBody(req, MAX_PASTE_IMAGE_BYTES);
+    const body = await readBody(req, limit);
     validatePasteImage(mime, body);
-    await pasteImageInInstance(inst, mime, body);
+    await pasteImageInInstance(inst, mime, body, { allowLargePng: largeOk });
     return { ok: true, outcome: 'dispatched' };
   } catch (e: any) {
-    if (e instanceof PasteError) return reply.code(e.statusCode).send({ error: e.message, outcome: e.outcome });
-    if (Number(e?.statusCode) === 413) return reply.code(413).send({ error: e.message, outcome: 'not-started' });
+    if (e instanceof PasteError) {
+      return reply.code(e.statusCode).send({ error: e.message, ...(e.code ? { code: e.code } : {}), outcome: e.outcome });
+    }
+    if (Number(e?.statusCode) === 413) {
+      if (isPng && !largeOk) {
+        return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big', outcome: 'not-started' });
+      }
+      return reply.code(413).send({ error: e.message, outcome: 'not-started' });
+    }
     return reply.code(400).send({ error: '实例不支持图片粘贴', outcome: 'not-started' });
   }
 });
@@ -878,7 +1058,7 @@ app.post('/api/instances/:id/key', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  if (!requireControl(id, u, reply)) return;
+  if (!requireControl(id, u, req, reply)) return;
   const { key } = (req.body as any) ?? {};
   if (!key || typeof key !== 'string') return reply.code(400).send({ error: '按键名为空' });
   try {
@@ -1621,6 +1801,10 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
     }
     socket.destroy();
   };
+  if (isFromInstanceNetwork(req.socket.remoteAddress)) {
+    reject('INSTANCE_NETWORK');
+    return;
+  }
   // DNS-rebinding gate for WebSocket upgrades (Fastify's onRequest hook does
   // not run on raw upgrades). KasmVNC proxying goes through this path.
   if (!isRequestHostAllowed(req.headers.host, req.headers['x-forwarded-host'], ALLOWED_HOSTS)) {
@@ -1640,6 +1824,24 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
     return;
   }
   const inst = findInstance(parsed.id)!;
+  // 桌面连接（/websockify）带着页面的查看者标识（woc_viewer，见「单连接」）：取出来、从转发地址里去掉。
+  // 已被别处接管的页面（它的 noVNC 在自动重连）直接 409 拒绝，免得把正在用的那一处踢掉；音频桥等其它 ws 不参与。
+  let viewer: string | null = null;
+  const isVnc = parsed.rest.startsWith('/websockify');
+  if (isVnc) {
+    const q = new URL(parsed.rest, 'http://x');
+    const v = q.searchParams.get('woc_viewer');
+    q.searchParams.delete('woc_viewer');
+    parsed.rest = q.pathname + q.search;
+    viewer = v && VIEWER_ID_RE.test(v) ? v : null;
+    if (supersededBy(inst.id, viewer)) {
+      if (shouldLogVncReject(inst.id, 'SUPERSEDED')) {
+        appendInstanceLog(inst.id, '[vnc] 已被别处接管的页面在自动重连，已拒绝（该页面会提示「在这里继续使用」）');
+      }
+      socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+  }
   req.url = parsed.rest;
   (req as any)._wocAuth = basicAuth(inst);
   (req as any)._wocInstId = inst.id;
@@ -1647,6 +1849,8 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   // 与实例容器内 KasmVNC 的 "got client connection" 按时间对齐，即可看出卡在哪一段。
   const ip = (req.socket && req.socket.remoteAddress) || '?';
   const uname = (u as any).username || '?';
+  // 没带标识的（面板升级前打开、还没刷新的旧页面）每条连接当一个新页面：能接管，但挡不住它重连
+  if (isVnc) attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket);
   appendInstanceLog(inst.id, `[vnc] 连接尝试 user=${uname} ip=${ip}`);
   const t0 = Date.now();
   socket.on('close', () => appendInstanceLog(inst.id, `[vnc] 连接关闭（持续 ${Math.round((Date.now() - t0) / 1000)}s）`));
@@ -1660,6 +1864,8 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
 
 // 等待 Docker 就绪（socket-proxy 晚到几秒时避免启动探测落空，移植自上游 b0ff007）
 await waitForDocker();
+// 上次整卷恢复被面板重启打断的，先收尾再拉起实例（移植自上游 d3f0eee）
+await recoverInterruptedRestores(listInstances().map((p) => findInstance(p.id)!).filter(Boolean));
 // 探测面板网络 + 重启后把已登记实例的容器拉起来
 await ensureNetwork().catch(() => {});
 // WOC_BOOT_NO_AUTOSTART：逗号分隔的实例 ID。面板启动时不去拉起这些实例，保持它们当时的运行 / 停止状态
@@ -1672,12 +1878,24 @@ for (const pub of listInstances()) {
     app.log.info(`[instance] WOC_BOOT_NO_AUTOSTART：启动时跳过实例 ${pub.id}，保持其当前状态`);
     continue;
   }
+  const inst = findInstance(pub.id)!;
+  if (inst.createError) {
+    if ((await instanceRuntime(inst)) === 'missing') {
+      appendPanelLog('WARN', `实例「${inst.name}」(id=${inst.id}) 上次创建没成功（${inst.createError}），启动时不自动重试，等管理员在卡片上点「重试创建」`);
+      if (inst.createError === PENDING_CREATE.summary) appendInstanceLog(inst.id, `${PENDING_CREATE.summary}，等管理员点「重试创建」`);
+      continue;
+    }
+    setInstanceCreateError(inst.id, null);
+  }
   try {
-    await ensureRunning(findInstance(pub.id)!);
+    await ensureRunning(inst);
   } catch (e: any) {
     app.log.warn(`[instance] 启动实例 ${pub.id} 失败: ${e?.message || e}`);
   }
 }
+// 启动网络体检 + 定时复查实例专用网络（移植上游 2cb3f1e + 5ba0d20）
+void checkInstanceNetworks(listInstances().map((p) => findInstance(p.id)!).filter(Boolean)).catch(() => {});
+watchInstanceNetwork();
 
 // Watchdog：KasmVNC/Xvnc 长跑会泄漏（实测 24h 可达 ~9 GiB），小内存机器会被拖垮。
 // 两档阈值，按"是否有人在用"决定时机：

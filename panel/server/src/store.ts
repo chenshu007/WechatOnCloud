@@ -65,6 +65,10 @@ export interface Instance {
   // hard：内存超此值时，无论是否有人在会话都重启（防止 OOM 拖垮宿主）。
   memSoftLimitMB?: number;
   memHardLimitMB?: number;
+  // 容器还没建成功时的原因（移植上游 1f04426，#129）：创建/重试失败时写入，建成后清除。
+  createError?: string;
+  createErrorHint?: string;
+  createErrorAt?: string;
 }
 
 // 面板级全局设置（持久化进 accounts.json）。
@@ -306,6 +310,15 @@ function parseIdFromVolume(volumeName: string): string | null {
   return m ? m[1] : null;
 }
 
+// 名称留空时自动命名：「微信 1」「微信 2」……取第一个没被占用的编号（移植上游 972d0c3）
+function autoInstanceName(type: AppType): string {
+  const used = new Set(data.instances.map((i) => i.name));
+  for (let n = 1; ; n++) {
+    const name = `${APP_LABELS[type]} ${n}`;
+    if (!used.has(name)) return name;
+  }
+}
+
 export function createInstance(
   name: string,
   createdBy: string,
@@ -326,7 +339,7 @@ export function createInstance(
   }
   const inst: Instance = {
     id,
-    name: name.trim() || `${APP_LABELS[type]}-${id.slice(0, 4)}`,
+    name: name.trim() || autoInstanceName(type),
     appType: type,
     containerName: `woc-wx-${id}`,
     volumeName,
@@ -374,6 +387,23 @@ export function setInstanceIcon(id: string, icon: string | null) {
   }
   persist();
   return publicInstance(inst);
+}
+
+// 记下 / 清除「容器没建成」的原因（移植上游 1f04426）。实例已被删掉时静默忽略。
+export function setInstanceCreateError(id: string, err: { summary: string; advice?: string } | null) {
+  const inst = findInstance(id);
+  if (!inst) return;
+  if (err) {
+    inst.createError = err.summary.slice(0, 500);
+    inst.createErrorHint = (err.advice || '').slice(0, 1000) || undefined;
+    inst.createErrorAt = new Date().toISOString();
+  } else {
+    if (inst.createError === undefined) return;
+    delete inst.createError;
+    delete inst.createErrorHint;
+    delete inst.createErrorAt;
+  }
+  persist();
 }
 
 export function removeInstance(id: string) {

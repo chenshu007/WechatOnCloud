@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PassThrough } from 'node:stream';
 import Docker from 'dockerode';
-import { validatePasteImage, withInstanceInput, IMAGE_PASTE_SCRIPT, PasteError } from '../src/image-paste.js';
+import { validatePasteImage, withInstanceInput, IMAGE_PASTE_SCRIPT, PASTE_IMAGE_PNG_MAX, PasteError } from '../src/image-paste.js';
 // 先松开 xdotool 自己可能按住的修饰键、再不带 --clearmodifiers 地按（上游 31c5146：粘图后下一条文字变成「v」）
 const RELEASE = 'keyup --delay 0 Control_L Control_R Shift_L Shift_R Alt_L Alt_R Meta_L Meta_R Super_L Super_R ISO_Level3_Shift';
 import { installImagePasteBridge } from '../../web/src/image-paste-bridge.ts';
+import { pasteImageWithFallback, shouldRetryCompressed, pasteImageNeedsFit } from '../../web/src/pasteImage.ts';
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1kAAAAASUVORK5CYII=','base64');
 test('image MIME, signatures, size and unsupported formats are checked',()=>{
  validatePasteImage('image/png',png);
@@ -111,4 +112,53 @@ test('remote image read checks PNG and uses bounded read without key dispatch',a
  assert.deepEqual(await readClipboardImage(inst),png);
  assert.equal(calls.length,1);assert.match(calls[0][2],/head -c 67108865/);assert.doesNotMatch(calls[0][2],/xdotool| -i /);
  invalid=true;await assert.rejects(readClipboardImage(inst),PasteError);
+});
+
+test('large PNG >1MB is rejected with png_too_big when allowLargePng is false', async () => {
+  const { pasteImageInInstance } = await import('../src/docker.js');
+  const bigPng = Buffer.concat([png, Buffer.alloc(PASTE_IMAGE_PNG_MAX + 1)]);
+  const inst = { containerName: 'test-large', appType: 'wechat' } as any;
+  await assert.rejects(
+    pasteImageInInstance(inst, 'image/png', bigPng, { allowLargePng: false }),
+    (e: any) => e instanceof PasteError && e.statusCode === 413 && e.code === 'png_too_big' && e.outcome === 'not-started',
+  );
+});
+
+test('pasteImageWithFallback retries compressed on 413/png_too_big/clipboard_stuck/network, not timeout or small/gif', async () => {
+  const bigPng = new Blob([new Uint8Array(1_200_000)], { type: 'image/png' });
+  const smallPng = new Blob([new Uint8Array(100_000)], { type: 'image/png' });
+  const bigGif = new Blob([new Uint8Array(1_200_000)], { type: 'image/gif' });
+  assert.equal(pasteImageNeedsFit(bigPng), true);
+  assert.equal(pasteImageNeedsFit(smallPng), false);
+  assert.equal(pasteImageNeedsFit(bigGif), false);
+  assert.equal(shouldRetryCompressed({ status: 413 }), true);
+  assert.equal(shouldRetryCompressed({ code: 'png_too_big' }), true);
+  assert.equal(shouldRetryCompressed({ code: 'clipboard_stuck' }), true);
+  assert.equal(shouldRetryCompressed({ kind: 'network' }), true);
+  assert.equal(shouldRetryCompressed({ kind: 'timeout' }), false);
+  assert.equal(shouldRetryCompressed({ status: 403 }), false);
+
+  let attempts = 0;
+  let compressedCalled = 0;
+  const res = await pasteImageWithFallback(
+    bigPng,
+    async (b) => {
+      attempts++;
+      if (b.size > 1_000_000) throw Object.assign(new Error('too big'), { status: 413, code: 'png_too_big' });
+    },
+    async () => new Blob([new Uint8Array(500_000)], { type: 'image/png' }),
+    () => { compressedCalled++; },
+  );
+  assert.deepEqual(res, { compressed: true });
+  assert.equal(attempts, 2);
+  assert.equal(compressedCalled, 1);
+
+  await assert.rejects(
+    pasteImageWithFallback(
+      bigPng,
+      async () => { throw Object.assign(new Error('timeout'), { kind: 'timeout' }); },
+      async () => smallPng,
+    ),
+    /timeout/,
+  );
 });

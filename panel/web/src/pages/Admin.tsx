@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Cropper from 'react-easy-crop';
-import { api, APP_LABELS, appProfile, fmtUploadSize, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo } from '../api';
+import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo } from '../api';
 import { InstanceIcon, ICON_CHOICES } from '../AppIcon';
 import { useUI, PasswordInput } from '../ui';
 import { useAuth } from '../auth';
@@ -263,10 +263,10 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
     return () => window.clearTimeout(timer.current);
   }, []);
 
-  // 安装/更新进行中时轮询进度
+  // 安装/更新、后台创建（拉镜像）进行中时轮询进度
   useEffect(() => {
     window.clearTimeout(timer.current);
-    if (instances.some((i) => BUSY_PHASES.includes(i.wechat.phase))) timer.current = window.setTimeout(load, 1500);
+    if (instances.some((i) => BUSY_PHASES.includes(i.wechat.phase) || i.provision?.state === 'creating')) timer.current = window.setTimeout(load, 1500);
     return () => window.clearTimeout(timer.current);
   }, [instances]);
 
@@ -289,8 +289,9 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
   const start = async (inst: InstanceWithStatus) => {
     setAct(inst.id, '启动中…');
     try {
-      await api.instanceStart(inst.id);
-      toast('实例已启动', 'ok');
+      const r = await api.instanceStart(inst.id);
+      if (r?.started) toast('已开始创建容器，进度见卡片', 'info');
+      else toast('实例已启动', 'ok');
       await load();
     } catch (e: any) {
       toast(e.message || '启动失败', 'error');
@@ -1035,7 +1036,10 @@ function InstanceAdminCard({
   const busy = BUSY_PHASES.includes(wx.phase);
   const installed = wx.installed && wx.phase !== 'downloading';
   const offline = inst.runtime !== 'running';
-  const working = !!acting || busy; // 生命周期操作中 或 微信下载/更新中 → 锁住卡片
+  const prov = inst.provision;
+  const creating = prov?.state === 'creating';
+  const createFailed = prov?.state === 'failed';
+  const working = !!acting || busy || creating; // 生命周期操作中 / 微信下载更新中 / 后台创建中 → 锁住卡片
   const [menuOpen, setMenuOpen] = useState(false); // 「管理」菜单是否展开（悬浮层，不占文档流）
   const menuRef = useRef<HTMLDivElement>(null);
   // 悬浮下拉：点击菜单外部时关闭
@@ -1052,6 +1056,8 @@ function InstanceAdminCard({
 
   let badge: { text: string; cls: string };
   if (acting) badge = { text: '处理中', cls: 'tag-busy' };
+  else if (creating) badge = { text: '创建中', cls: 'tag-busy' };
+  else if (createFailed) badge = { text: '创建失败', cls: 'tag-off' };
   else if (offline) badge = { text: inst.runtime === 'missing' ? '未创建' : '已停止', cls: 'tag-off' };
   else if (busy) badge = { text: '处理中', cls: 'tag-busy' };
   else if (installed) badge = { text: '在线', cls: 'tag-on' };
@@ -1059,6 +1065,8 @@ function InstanceAdminCard({
 
   let sub: string;
   if (acting) sub = acting;
+  else if (prov && creating) sub = provisionProgressText(prov);
+  else if (createFailed) sub = prov?.error || '创建失败';
   else if (busy) sub = wx.percent >= 0 ? `${wx.message || '处理中'} ${wx.percent}%` : wx.message || '请稍候…';
   else if (wx.phase === 'error') sub = wx.message || '操作失败，可重试';
   else if (offline) sub = inst.runtime === 'missing' ? '容器尚未创建' : '容器已停止';
@@ -1071,27 +1079,32 @@ function InstanceAdminCard({
         <span className="inst-name">{inst.name}</span>
         <span className={'tag ' + badge.cls}>{badge.text}</span>
       </div>
-      <div className="inst-sub">
+      <div className={'inst-sub' + (createFailed && !acting ? ' is-error' : '')}>
         {sub}
-        {!acting && ` · 可访问 ${userCount} 人`}
+        {!acting && !createFailed && ` · 可访问 ${userCount} 人`}
       </div>
+      {createFailed && !acting && prov?.hint && <div className="inst-hint">{prov.hint}</div>}
 
       {working && (
         <div className="wx-progress">
           <div
-            className={'wx-progress-bar' + (acting || wx.percent < 0 ? ' indeterminate' : '')}
-            style={!acting && wx.percent >= 0 ? { width: `${wx.percent}%` } : undefined}
+            className={'wx-progress-bar' + (acting || creating || wx.percent < 0 ? ' indeterminate' : '')}
+            style={!acting && !creating && wx.percent >= 0 ? { width: `${wx.percent}%` } : undefined}
           />
         </div>
       )}
 
-      {/* 进行中（升级/重启/停止/下载）时隐藏所有操作，避免重复点击 */}
+      {/* 进行中（升级/重启/停止/下载/创建）时隐藏所有操作，避免重复点击 */}
       {!working && (
         <>
           <div className="inst-actions">
             {offline ? (
               <button className="btn btn-primary inst-act-wide" onClick={onStart}>
-                {inst.runtime === 'missing' ? '创建并启动' : '启动实例'}
+                {createFailed ? '重试创建' : inst.runtime === 'missing' ? '创建并启动' : '启动实例'}
+              </button>
+            ) : !installed && profile.needsInstall ? (
+              <button className="btn btn-primary inst-act-wide" onClick={() => onTrigger(inst, 'install')}>
+                {wx.phase === 'error' ? '重新下载安装' : `下载安装${profile.label}`}
               </button>
             ) : (
               <button className="btn btn-primary inst-act-wide" disabled={!installed} onClick={onEnter} title={installed ? '' : '需先下载安装' + profile.label}>
@@ -1404,11 +1417,11 @@ function VolumeManager({ inst, onClose, onChanged }: { inst: InstanceWithStatus;
       const running = inst.runtime === 'running';
       const ok = await confirm({
         title: '恢复整卷备份？',
-        body: `将用「${file.name}」覆盖该实例 /config 中的数据（含登录态、聊天库），不可撤销。只接受本系统导出的整卷备份。${
+        body: `该实例的 /config 将还原成「${file.name}」里的内容：现有数据（含登录态、聊天库）会被替换，备份里没有的文件也会删掉，不可撤销。只接受本系统导出的整卷备份；恢复失败会自动退回恢复前的数据。${
           running ? '实例正在运行，写入前会自动停止、写完自动启动。' : ''
         }`,
         danger: true,
-        confirmText: '覆盖恢复',
+        confirmText: '恢复',
       });
       if (!ok) return;
       await run(
@@ -1676,6 +1689,7 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const { toast } = useUI();
   // 未使用的旧数据卷（之前删除实例但未勾选「彻底清除」时保留下来的），允许在此复用以继承聊天记录。
   const [orphans, setOrphans] = useState<{ name: string; createdAt?: string }[]>([]);
   const [reuse, setReuse] = useState<string>(''); // '' = 不复用，新建空卷
@@ -1699,6 +1713,7 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
     setBusy(true);
     try {
       await api.createInstance(name.trim(), [...sel], reuse || undefined, appType);
+      toast('实例已登记，正在后台创建，进度见卡片', 'info');
       onDone();
     } catch (e: any) {
       setErr(e.message || '创建失败');
@@ -1727,7 +1742,7 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
             </button>
           ))}
         </div>
-        <input className="input" placeholder="实例名称（留空自动命名）" value={name} onChange={(e) => setName(e.target.value)} />
+        <input className="input" placeholder="实例名称（留空自动命名）" maxLength={30} value={name} onChange={(e) => setName(e.target.value)} />
         <div className="field-label">允许访问的子账号（管理员默认可访问全部）</div>
         <ChipMultiSelect
           options={subs.map((u) => ({ id: u.id, label: u.username }))}
@@ -1754,13 +1769,14 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
         )}
         {err && <div className="error">{err}</div>}
         <div className="muted small" style={{ marginTop: 4 }}>
-          创建后拉起一个新的 {APP_LABELS[appType]} 容器；进入实例后点「下载并安装」，再登录即可。
+          创建后在后台拉起一个新的 {APP_LABELS[appType]} 容器（本地没有实例镜像时先自动拉取，首次可能要几分钟，进度见卡片）
+          {appProfile(appType).needsInstall ? `；建好后点卡片上的「下载安装${APP_LABELS[appType]}」，再进入实例登录。` : '。'}
         </div>
         <div className="modal-actions">
           <button type="button" className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn btn-primary" disabled={busy || !name.trim()}>
+          <button className="btn btn-primary" disabled={busy}>
             创建
           </button>
         </div>

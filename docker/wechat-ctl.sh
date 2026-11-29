@@ -163,8 +163,10 @@ do_install() (
 
   write_status downloading 0 "正在下载微信安装包"
   # 断点续传下载（-C -）：网络半路中断/被中间设备掐断时，下次从已下字节【继续】而非从 0 重来
-  #（这正是"反复卡在同一百分比退出"的解药）。--retry-all-errors 对传输中断也重试；外层再多轮兜底。
-  # 关键：绝不在重试前删 $tmp —— 保留部分文件才能续传。
+  #（这正是"反复卡在同一百分比退出"的解药）。关键：绝不在重试前删 $tmp —— 保留部分文件才能续传。
+  # 不用 curl 自带的 --retry：它重试前会把本次已下的部分截掉、从本次起点重下（卡在 80% 就要重下八成），
+  # 中断 / 卡住一律由外层循环接手按已下字节续传，并在主备地址间轮换（移植上游 a18c706）。
+  local pretransfer_rounds=0
   while [ "$attempt" -lt 6 ]; do
     attempt=$((attempt+1))
     failed_pretransfer=0
@@ -179,7 +181,7 @@ do_install() (
       fi
       before="$(stat -c%s "$tmp" 2>/dev/null || echo 0)"
       metrics="$tmp.metrics"
-      curl -fSL -C - --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
+      curl -fSL -C - --connect-timeout 20 \
            --max-time 600 --speed-time 60 --speed-limit 1024 \
            --write-out '%{http_code} %{time_connect}\n' \
            -A "$UA" -o "$tmp" "$base/$file" > "$metrics" & pid=$!
@@ -211,8 +213,13 @@ do_install() (
       # against an unresumable partial file. Ordinary network errors retain it.
       if [ "$rc" -eq 33 ] || [ "$rc" -eq 36 ]; then rm -f "$tmp"; fi
     done
-    if [ "$attempt" -eq 1 ] && [ "$failed_pretransfer" -eq 2 ]; then
-      log "两个下载地址均未开始传输，停止外层重试：主地址 ${main_reason}；备用地址 ${fallback_reason}"
+    if [ "$failed_pretransfer" -eq 2 ]; then
+      pretransfer_rounds=$((pretransfer_rounds+1))
+    else
+      pretransfer_rounds=0
+    fi
+    if [ "$pretransfer_rounds" -ge 2 ]; then
+      log "前两轮两个下载地址均未开始传输，停止外层重试：主地址 ${main_reason}；备用地址 ${fallback_reason}"
       write_status error 0 "两个微信下载地址均不可用：主地址 ${main_reason}；备用地址 ${fallback_reason}。请检查 NAS 的 DNS、网络、代理或证书后重试"
       return 1
     fi

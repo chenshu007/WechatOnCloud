@@ -18,12 +18,23 @@ PAGE_SIZE = 4096
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
+def normalize_wxid(raw_wxid: str) -> str:
+    s = (raw_wxid or "").strip()
+    if not s:
+        return ""
+    if s.startswith("wxid_"):
+        m = re.match(r"^(wxid_.+)_[0-9a-fA-F]{4}$", s)
+        return m.group(1) if m else s
+    m = re.match(r"^(.+)_[0-9a-fA-F]{4}$", s)
+    return m.group(1) if m else s
+
+
 def find_wechat_pid():
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         try:
-            with open(f"/proc/{entry}/comm", "r") as f:
+            with open(f"/proc/{entry}/comm", "r", encoding="utf-8") as f:
                 if f.read().strip() == "wechat":
                     return int(entry)
         except OSError:
@@ -93,7 +104,6 @@ def load_v2_dat_samples(dat_paths, limit=5):
 
 def verify_dat_aes_key(key16: bytes, dat_samples) -> bool:
     cipher = AES.new(key16, AES.MODE_ECB)
-    # Fast reject on first sample
     pt0 = cipher.decrypt(dat_samples[0][1])
     if not (pt0[:3] == b"\xff\xd8\xff" or pt0[:4] == b"\x89PNG" or pt0[:4] == b"RIFF" or pt0[:4] == b"GIF8"):
         return False
@@ -107,7 +117,7 @@ def verify_dat_aes_key(key16: bytes, dat_samples) -> bool:
 
 def iter_mem_regions(pid: int):
     regions = []
-    with open(f"/proc/{pid}/maps", "r") as f:
+    with open(f"/proc/{pid}/maps", "r", encoding="utf-8") as f:
         for line in f:
             parts = line.split()
             if len(parts) < 2:
@@ -135,8 +145,9 @@ def main():
     print(f"[*] Found wechat PID: {pid}", flush=True)
 
     wxid, wxid_dir = find_wxid_dir()
+    account_wxid = normalize_wxid(wxid)
     db_root = os.path.join(wxid_dir, "db_storage")
-    print(f"[*] wxid: {wxid}", flush=True)
+    print(f"[*] wxid_dir: {wxid} (account_wxid: {account_wxid})", flush=True)
 
     db_info = {}
     salt_to_dbs = {}
@@ -177,7 +188,7 @@ def main():
     last_report = 0
 
     with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
-        for start, end, pathname in regions:
+        for start, end, _pathname in regions:
             size = end - start
             try:
                 mem.seek(start)
@@ -187,9 +198,12 @@ def main():
             total_bytes += len(buf)
             if total_bytes - last_report >= 100 * 1024 * 1024:
                 last_report = total_bytes
-                print(f"    ... scanned {total_bytes / (1024*1024):.0f} MB ({time.time()-t0:.1f}s), db_keys={len(found_db_keys)}, aes={'OK' if found_dat_aes_key else 'no'}", flush=True)
+                print(
+                    f"    ... scanned {total_bytes / (1024*1024):.0f} MB ({time.time()-t0:.1f}s), "
+                    f"db_keys={len(found_db_keys)}, aes={'OK' if found_dat_aes_key else 'no'}",
+                    flush=True,
+                )
 
-            # 1. Fast scan for x'<64hex><32hex>'
             if b"x'" in buf:
                 for m in pat_xkey.finditer(buf):
                     xkey_hits_raw += 1
@@ -204,7 +218,6 @@ def main():
                                 found_db_keys[rel] = key_hex
                                 print(f"[+] VERIFIED DB KEY: {rel}", flush=True)
 
-            # 2. Fast scan for 32-char lowercase hex candidates (V2 .dat AES key)
             if found_dat_aes_key is None and dat_samples:
                 for m in pat_hex32.finditer(buf):
                     h32 = m.group(0)
@@ -213,17 +226,21 @@ def main():
                         tested_aes.add(cand_ascii)
                         if verify_dat_aes_key(cand_ascii, dat_samples):
                             found_dat_aes_key = cand_ascii.decode("ascii")
-                            print(f"[+] VERIFIED V2 DAT AES KEY (ascii16 from hex32)!", flush=True)
+                            print("[+] VERIFIED V2 DAT AES KEY (ascii16 from hex32)!", flush=True)
                             break
                     cand_raw = bytes.fromhex(h32.decode("ascii"))
                     if cand_raw not in tested_aes:
                         tested_aes.add(cand_raw)
                         if verify_dat_aes_key(cand_raw, dat_samples):
                             found_dat_aes_key = "hex:" + cand_raw.hex()
-                            print(f"[+] VERIFIED V2 DAT AES KEY (raw16 from hex32)!", flush=True)
+                            print("[+] VERIFIED V2 DAT AES KEY (raw16 from hex32)!", flush=True)
                             break
 
-    print(f"[*] Done in {time.time()-t0:.1f}s. Scanned {total_bytes / (1024*1024):.1f} MB (xkey regex hits={xkey_hits_raw}, aes candidates={len(tested_aes)})", flush=True)
+    print(
+        f"[*] Done in {time.time()-t0:.1f}s. Scanned {total_bytes / (1024*1024):.1f} MB "
+        f"(xkey regex hits={xkey_hits_raw}, aes candidates={len(tested_aes)})",
+        flush=True,
+    )
     print(f"[*] Found DB keys: {len(found_db_keys)}/{len(db_info)}", flush=True)
     for rel in sorted(db_info.keys()):
         status = "OK" if rel in found_db_keys else "MISSING"
@@ -235,14 +252,15 @@ def main():
     out_path = os.environ.get("KEYS_OUT", "/secrets/keys.json")
     result = {
         "wxid": wxid,
+        "account_wxid": account_wxid,
         "wechat_version": "4.1.1.8",
         "db_keys": found_db_keys,
         "dat_aes_key": found_dat_aes_key,
         "dat_xor_key": xor_key,
     }
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with open(out_path, "w") as f:
-        json.dump(result, f, indent=2)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
     os.chmod(out_path, 0o600)
     print(f"[*] Saved keys to {out_path} (mode 600)", flush=True)
 

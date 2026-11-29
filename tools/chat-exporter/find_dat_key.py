@@ -11,7 +11,8 @@ def main():
 
     pid = next(int(e) for e in os.listdir("/proc") if e.isdigit() and os.path.exists(f"/proc/{e}/comm") and open(f"/proc/{e}/comm").read().strip() == "wechat")
     keys_path = "/secrets/keys.json"
-    keys = json.load(open(keys_path))
+    with open(keys_path, "r", encoding="utf-8") as kf:
+        keys = json.load(kf)
     wxid = keys["wxid"]
     xor_key = keys["dat_xor_key"]
 
@@ -64,7 +65,8 @@ def main():
         sys.exit(1)
 
     keys["dat_aes_key"] = found
-    json.dump(keys, open(keys_path, "w"), indent=2)
+    with open(keys_path, "w", encoding="utf-8") as kf:
+        json.dump(keys, kf, ensure_ascii=False, indent=2)
     os.chmod(keys_path, 0o600)
     print("[+] Verified and saved dat_aes_key to /secrets/keys.json")
 

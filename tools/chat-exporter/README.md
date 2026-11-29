@@ -16,6 +16,7 @@ A standalone, read-only sidecar toolkit for exporting specified contacts' chat h
 3. **Phase 2 — Unprivileged manual export** (`export.sh`):
    - Runs **without** `SYS_PTRACE` and **without** PID namespace sharing; copies `.db` + `-wal` + `-shm` snapshots to an ephemeral `/tmp` directory inside the container, decrypts offline, and exports only the specified contact(s).
    - **Images**: Locates `.dat` via `packed_info_data` + `hardlink.db` fallback, prefers original over thumbnail, and automatically falls back to standard JPEG thumbnail if the original is WeChat's proprietary `wxgf` format (`image_status: "thumbnail_wxgf_fallback"`).
+   - **Videos**: Parses `type=43/62` XML metadata (`md5`, `playlength`, `length`), locates unencrypted `.mp4` and cover `.jpg` via `packed_info_data` + `video_hardlink_info_v4`, exports lightweight cover thumbnails into `videos/` (zero `.mp4` disk duplication during sync), and exposes `get_video` on `woc-chat-mcp` to live-read `.mp4` from `/config:ro` and extract evenly spaced `ffmpeg` keyframes as native MCP `ImageContent` (with automatic HD cover fallback when `.mp4` is not yet downloaded).
    - **Voice STT**: Decodes SILK v3 blobs from `media_*.db` via `pilk` + `ffmpeg`, transcribes with Gemini Flash (`gemini-2.5-flash`), and caches results locally by audio SHA256 (`.stt_cache.json`).
    - **Permissions**: Outputs directories as `750` and files as `640` (owner `EXPORT_UID:EXPORT_GID`, default `1000:10`), making it easy to mount read-only (`:ro`) into local NAS AI Agent containers while keeping plaintext exports outside cloud backup paths.
 
@@ -39,8 +40,15 @@ chmod 600 secrets/.env
 # 4. List contacts with message counts
 ./export.sh --list-contacts "keyword"
 
-# 5. Export a specified contact (with optional date range)
+# 5. Export a specified contact (with optional date range or incremental mode)
 ./export.sh --contact "Remark or Nickname or wxid" --since 2026-01-01
+./export.sh --contact "Remark or Nickname or wxid" --incremental
+
+# 6. Run the read-only Streamable HTTP MCP server (`woc-chat-mcp`)
+docker compose --env-file secrets/.env up -d
+
+# 7. Run unit tests
+python3 -m unittest discover -v -s tests
 ```
 
 If your user requires `sudo docker`, prefix commands with `DOCKER_CMD="sudo -n docker"`.
@@ -49,9 +57,10 @@ If your user requires `sudo docker`, prefix commands with `DOCKER_CMD="sudo -n d
 
 ```text
 <EXPORT_OUT_DIR>/<ContactName>_<short_id>/
-├── messages.jsonl    # Chronological JSONL (relative image paths, quotes, metadata, voice transcripts)
+├── messages.jsonl    # Chronological JSONL (relative image/video paths, quotes, metadata, voice transcripts)
 ├── images/           # Decrypted standard JPG/PNG/WEBP images
-└── manifest.json     # Export summary (counts, image statuses, STT cache stats)
+├── videos/           # Native HD video cover thumbnails (and optional .mp4 when save_mp4=true)
+└── manifest.json     # Export summary (counts, image/video statuses, STT cache stats)
 ```
 
 ## Notes on WeChat Version Compatibility

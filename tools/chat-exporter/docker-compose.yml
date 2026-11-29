@@ -1,0 +1,37 @@
+services:
+  woc-chat-mcp:
+    image: ${EXPORTER_IMAGE:-woc-chat-exporter:local}
+    container_name: woc-chat-mcp
+    restart: unless-stopped
+    command: ["python3", "-u", "/app/mcp_server.py"]
+    ports:
+      - "${MCP_PORT:-8765}:8765"
+    env_file:
+      - path: ./secrets/.env
+        required: false
+    environment:
+      PYTHONUTF8: "1"
+      LANG: "C.UTF-8"
+      LC_ALL: "C.UTF-8"
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8765"
+      EXPORT_UID: "${EXPORT_UID:-1000}"
+      EXPORT_GID: "${EXPORT_GID:-10}"
+      KEYS_FILE: "/secrets/keys.json"
+      EXPORT_OUT: "/output"
+      # Optional: configure HTTP(S)_PROXY / NO_PROXY via environment or ./secrets/.env
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1}"
+    volumes:
+      - woc_data:/config:ro
+      - .:/app:ro
+      - ./secrets:/secrets:ro
+      - ${EXPORT_OUT_DIR:-./output}:/output:rw
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  woc_data:
+    external: true
+    name: ${WOC_VOLUME:-woc-data-${WOC_INSTANCE_ID:?Set WOC_INSTANCE_ID in secrets/.env or environment}}

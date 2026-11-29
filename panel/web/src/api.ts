@@ -121,6 +121,26 @@ function uploadHttpError(status: number): string {
   return `上传失败（HTTP ${status}）`;
 }
 
+// 粘贴图片的超时：30 秒起步，再按 32KB/s 给足传输时间（移植上游 4436fe1 + 82f86d9）
+export function pasteImageTimeoutMs(size: number): number {
+  return 30_000 + Math.ceil(size / 32_768) * 1000;
+}
+export function pasteImageHttpError(status: number, size: number): string {
+  if (status === 413) {
+    return `图片（${fmtUploadSize(size)}）被反向代理拒收（HTTP 413）：反代限制了上传大小，nginx 默认只放行 1MB，请把 client_max_body_size 调大（如 50m）`;
+  }
+  if (status === 502 || status === 504) return `粘贴图片失败（HTTP ${status}）：反向代理超时，或面板正在重启`;
+  return `粘贴图片失败（HTTP ${status}）`;
+}
+export interface PasteError extends Error {
+  status?: number;
+  code?: string;
+  kind?: 'network' | 'timeout';
+}
+function pasteError(message: string, extra: Partial<PasteError>): PasteError {
+  return Object.assign(new Error(message), extra);
+}
+
 // 原始二进制上传（File 直传 application/octet-stream），带上传进度（fetch 拿不到上传进度，这里用 XHR）
 async function rawUpload(url: string, file: Blob, onProgress?: UploadProgress): Promise<any> {
   // 先发个普通请求探路：登录已失效、或反代身份网关要重新认证（apiFetch 会整页重载去认证）时，在这里就拦下，
@@ -291,18 +311,29 @@ export const api = {
     if (!res.headers.get('content-type')?.startsWith('image/png')) throw new Error('图片响应无效，请检查登录状态');
     return res.blob();
   },
-  pasteImage: async (id: string, file: File) => {
+  pasteImage: async (id: string, file: Blob) => {
     const abort = new AbortController();
-    const timer = window.setTimeout(() => abort.abort(), 70000);
+    const ms = pasteImageTimeoutMs(file.size);
+    const timer = window.setTimeout(() => abort.abort(), ms);
+    let res: Response;
     try {
-      const res = await apiFetch(`/api/instances/${id}/paste-image?type=${encodeURIComponent(file.type)}`, {
+      res = await apiFetch(`/api/instances/${id}/paste-image?type=${encodeURIComponent(file.type)}`, {
         method: 'POST', credentials: 'same-origin', signal: abort.signal,
         headers: { 'content-type': 'application/octet-stream' }, body: file,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.outcome !== 'dispatched') throw new Error(data.error || '粘贴结果未知，请检查输入框；不会自动重试');
-      return data;
-    } finally { window.clearTimeout(timer); }
+    } catch (e: any) {
+      if (abort.signal.aborted) {
+        throw pasteError(`粘贴图片超时（${Math.round(ms / 1000)} 秒没传完）：网络太慢或反向代理卡住了上传，可改用「文件」发送`, { kind: 'timeout' });
+      }
+      if (/重新验证/.test(e?.message || '')) throw e;
+      throw pasteError('粘贴图片失败：连接中断（网络断开，或反向代理限制了上传大小 / 时长）', { kind: 'network' });
+    } finally {
+      window.clearTimeout(timer);
+    }
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok) throw pasteError(data?.error || pasteImageHttpError(res.status, file.size), { status: res.status, code: data?.code });
+    if (data?.outcome !== 'dispatched') throw new Error(data?.error || '粘贴结果未知，请检查输入框；不会自动重试');
+    return data;
   },
   downloadFileUrl: (id: string, name: string) => `/api/instances/${id}/download?name=${encodeURIComponent(name)}`,
   deleteFile: (id: string, name: string) => req(`/api/instances/${id}/files?name=${encodeURIComponent(name)}`, { method: 'DELETE' }),

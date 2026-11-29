@@ -1,4 +1,4 @@
-import { MAX_PASTE_IMAGE_BYTES, PasteError, validatePasteImage } from './image-paste.js';
+import { MAX_PASTE_IMAGE_BYTES, PASTE_IMAGE_PNG_MAX, PASTE_IMAGE_PNG_TOO_BIG, PasteError, validatePasteImage } from './image-paste.js';
 import { createLoginRateLimiter } from './login-rate-limit.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
@@ -64,6 +64,7 @@ import {
   instanceLogs,
   buildDiagnostics,
   pasteImageInInstance,
+  instanceAcceptsLargePng,
   readClipboardImage,
   typeInInstance,
   clearInputInInstance,
@@ -852,22 +853,39 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   uploadRoute(reply);
   const u = requireAuth(req, reply);
   if (!u) return;
-  // octet-stream 不再整体缓冲（见 upload.ts）：先按声明长度拒绝超限，再按上限读入内存
-  if ((declaredLength(req) ?? 0) > MAX_PASTE_IMAGE_BYTES) return reply.code(413).send({ error: '图片过大', outcome: 'not-started' });
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例', outcome: 'not-started' });
   if (!requireControl(id, u, reply, { outcome: 'not-started' })) return;
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在', outcome: 'not-started' });
-  const mime = (req.query as any)?.type;
+  const mime = String((req.query as any)?.type || '').toLowerCase();
+  // PNG 超过 1MB 会卡死【旧】实例的容器剪贴板（移植上游 4436fe1 / 82f86d9）。已修复的实例（新镜像）放行原图；
+  // 旧实例按声明长度当场拒收并回 code=png_too_big，前端据此压缩后重试。
+  const isPng = mime === 'image/png';
+  const largeOk = isPng && (await instanceAcceptsLargePng(inst));
+  const limit = isPng && !largeOk ? PASTE_IMAGE_PNG_MAX : MAX_PASTE_IMAGE_BYTES;
+  // octet-stream 不再整体缓冲（见 upload.ts）：先按声明长度拒绝超限，再按上限读入内存
+  if ((declaredLength(req) ?? 0) > limit) {
+    if (isPng && !largeOk) {
+      return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big', outcome: 'not-started' });
+    }
+    return reply.code(413).send({ error: '图片过大', outcome: 'not-started' });
+  }
   try {
-    const body = await readBody(req, MAX_PASTE_IMAGE_BYTES);
+    const body = await readBody(req, limit);
     validatePasteImage(mime, body);
-    await pasteImageInInstance(inst, mime, body);
+    await pasteImageInInstance(inst, mime, body, { allowLargePng: largeOk });
     return { ok: true, outcome: 'dispatched' };
   } catch (e: any) {
-    if (e instanceof PasteError) return reply.code(e.statusCode).send({ error: e.message, outcome: e.outcome });
-    if (Number(e?.statusCode) === 413) return reply.code(413).send({ error: e.message, outcome: 'not-started' });
+    if (e instanceof PasteError) {
+      return reply.code(e.statusCode).send({ error: e.message, ...(e.code ? { code: e.code } : {}), outcome: e.outcome });
+    }
+    if (Number(e?.statusCode) === 413) {
+      if (isPng && !largeOk) {
+        return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big', outcome: 'not-started' });
+      }
+      return reply.code(413).send({ error: e.message, outcome: 'not-started' });
+    }
     return reply.code(400).send({ error: '实例不支持图片粘贴', outcome: 'not-started' });
   }
 });

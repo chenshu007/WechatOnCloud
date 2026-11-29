@@ -3,7 +3,8 @@ import { fatalErrorMsg, isExtensionErrorEvent } from '../vnc-errors';
 import { installSeamlessIme } from '../seamless-ime';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { api, appProfile } from '../api';
+import { api, appProfile, fmtUploadSize } from '../api';
+import { browserImageCodec, fitPasteImage, pasteImageWithFallback } from '../pasteImage';
 import { useUI } from '../ui';
 import { useAuth } from '../auth';
 import { useInstances } from '../AppShell';
@@ -293,11 +294,20 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showVnc]);
 
+  // 先传原图，旧实例 / 反代拒收大图时再压缩重试一次（移植上游 4436fe1 + 82f86d9）
+  const pasteImageWithRetry = async (instId: string, file: Blob) => {
+    await pasteImageWithFallback(
+      file,
+      (b) => api.pasteImage(instId, b),
+      async (b) => (await fitPasteImage(b, browserImageCodec)).blob,
+      () => toast(`图片较大（${fmtUploadSize(file.size)}），正在压缩后重试…`, 'ok'),
+    );
+  };
   const pasteImageFile = async (file: File) => {
     if (!id || imageBusy) return;
     setImageBusy(true);
     try {
-      await api.pasteImage(id, file);
+      await pasteImageWithRetry(id, file);
       setPasteFallback(null); setShowImagePaste(false);
       toast('已执行图片粘贴，请检查微信输入框（未发送）', 'ok');
     } catch (e) {
@@ -317,7 +327,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
       const blob = await item.getType('image/png');
       if (!id) return;
       const file = new File([blob], 'clipboard.png', {type:'image/png'});
-      try { await api.pasteImage(id, file); }
+      try { await pasteImageWithRetry(id, file); }
       catch (e) { setPasteFallback(file); throw e; }
       setShowImagePaste(false); toast('已执行图片粘贴，请检查微信输入框（未发送）', 'ok');
     }).catch(e => {
@@ -351,7 +361,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     const cleanup = installImagePasteBridge(win, doc, window, {
       image: async file => {
         try {
-          await api.pasteImage(id, file);
+          await pasteImageWithRetry(id, file);
           if (alive) { setPasteFallback(null); toast('已执行图片粘贴，请检查微信输入框（未发送）', 'ok'); }
         } catch (e) {
           if (alive) { setShowClip(true); setClipTab('image'); setPasteFallback(new File([file], `粘贴图片-${Date.now()}.${file.type.split('/')[1] || 'png'}`, {type:file.type})); }

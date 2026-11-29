@@ -69,6 +69,14 @@ ENV LANG=zh_CN.UTF-8 \
 COPY woc-www-patch.sh woc-ime.pl /woc/
 RUN chmod 755 /woc/woc-www-patch.sh && chmod 644 /woc/woc-ime.pl && /woc/woc-www-patch.sh
 
+# KasmVNC 不再去取 image/png 剪贴板（移植上游 4436fe1，#165「大于 1M 的图片粘贴卡死」）。
+# Xvnc 在 CLIPBOARD 一换主人就按 DLP_ClipTypes（默认 text/html,image/png）去取内容准备同步给浏览器，
+# 但超过 ~1MB 的数据走 INCR 分段且它从不收完，导致 xclip 死锁、应用按 Ctrl+V 读剪贴板跟着挂住。
+# 启动脚本来自滚动的 base 镜像：改完必须能 grep 到，否则构建直接失败，免得悄悄失效。
+RUN f=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
+    grep -q -- '-DLP_ClipTypes' "$f" || sed -i 's|/usr/local/bin/Xvnc \$DISPLAY \\|/usr/local/bin/Xvnc $DISPLAY -DLP_ClipTypes text/html \\|' "$f"; \
+    grep -q -- '/usr/local/bin/Xvnc \$DISPLAY -DLP_ClipTypes text/html \\' "$f"
+
 # Openbox 默认把所有窗口强制最大化。微信小程序窗口（WeChatAppEx 进程，无 WM_CLASS）被拉成整屏后，
 # 小程序按 rpx 随窗口宽度等比放大，元件变得巨大（用电脑浏览器连也像手机缩放）。
 # 追加一条规则：无 class 的 normal 窗口不最大化，让小程序按自己的默认手机尺寸开窗；

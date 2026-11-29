@@ -1,4 +1,4 @@
-import { IMAGE_PASTE_SCRIPT, PasteError, validatePasteImage, withInstanceInput } from './image-paste.js';
+import { IMAGE_PASTE_SCRIPT, PASTE_IMAGE_PNG_MAX, PASTE_IMAGE_PNG_TOO_BIG, PasteError, validatePasteImage, withInstanceInput } from './image-paste.js';
 import { parseTransferFiles } from './transfer-format.js';
 import { StringDecoder } from 'node:string_decoder';
 import { hostname } from 'node:os';
@@ -1087,15 +1087,47 @@ timeout 5 xclip -selection clipboard -t image/png -o 2>/dev/null | head -c 67108
   return content;
 }
 
+// 该实例的 KasmVNC 是否已不再去取 image/png 剪贴板（即大 PNG 不会卡死，移植上游 82f86d9）。
+// 直接看正在跑的 Xvnc / Xkasmvnc 启动参数，按「容器 id + 启动时间」缓存——升级实例 / 重启都会换掉它们。
+// 判断不了（容器没起、进程不在、exec 失败）一律按「没修复」处理：最坏只是多压缩一次，绝不会因此卡死应用。
+const largePngSafeCache = new Map<string, boolean>();
+export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> {
+  try {
+    const info: any = await docker.getContainer(inst.containerName).inspect();
+    const key = `${info.Id}@${info.State?.StartedAt}`;
+    const hit = largePngSafeCache.get(key);
+    if (hit !== undefined) return hit;
+    const out = await execCapture(
+      inst,
+      ['sh', '-c', 'p=$(pgrep -x Xvnc | head -1); [ -n "$p" ] || p=$(pgrep -x Xkasmvnc | head -1); [ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline'],
+      'abc',
+      5000,
+    );
+    const m = out.match(/-DLP_ClipTypes\s+(\S+)/);
+    const safe = !!m && !m[1].split(',').includes('image/png');
+    if (out.trim()) {
+      if (largePngSafeCache.size > 200) largePngSafeCache.clear();
+      largePngSafeCache.set(key, safe);
+    }
+    return safe;
+  } catch {
+    return false;
+  }
+}
+
 // Image API never retries a possibly dispatched Ctrl+V.
 export async function pasteImageInInstance(
   inst: Instance,
   mime: string,
   content: Buffer,
-  opts: { lockHeld?: boolean } = {},
+  opts: { lockHeld?: boolean; allowLargePng?: boolean } = {},
 ): Promise<void> {
   requireSupportedApp(inst);
   validatePasteImage(mime, content);
+  if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX) {
+    const allowLarge = opts.allowLargePng ?? (await instanceAcceptsLargePng(inst));
+    if (!allowLarge) throw new PasteError(PASTE_IMAGE_PNG_TOO_BIG, 413, 'not-started', 'png_too_big');
+  }
   const run = async (): Promise<void> => {
     let dir = '';
     try {
@@ -1108,7 +1140,10 @@ export async function pasteImageInInstance(
     }
     try {
       await execCapture(inst, ['bash', '-c', IMAGE_PASTE_SCRIPT, 'woc-image-paste', mime, dir + '/image'], 'abc', 55000);
-    } catch {
+    } catch (e: any) {
+      if (/容器剪贴板没有响应/.test(e?.message || '')) {
+        throw new PasteError('容器剪贴板没有响应，已放弃这次粘贴（图片可能太大，请改用「文件」发送）', 503, 'not-started', 'clipboard_stuck');
+      }
       throw new PasteError('图片粘贴结果未知，请检查输入框；不会自动重试，可改用上传为文件', 502, 'unknown');
     } finally {
       await execCapture(inst, ['rm', '-f', '--', dir + '/image'], 'abc', 5000).catch(() => {});

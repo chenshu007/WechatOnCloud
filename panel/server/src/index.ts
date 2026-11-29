@@ -918,6 +918,8 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   uploadRoute(reply);
   const u = requireAuth(req, reply);
   if (!u) return;
+  // octet-stream 不再整体缓冲（见 upload.ts）：先按全局上限拒绝超限，再按实例能力细分 PNG 上限
+  if ((declaredLength(req) ?? 0) > MAX_PASTE_IMAGE_BYTES) return reply.code(413).send({ error: '图片过大', outcome: 'not-started' });
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例', outcome: 'not-started' });
   if (!requireControl(id, u, req, reply, { outcome: 'not-started' })) return;
@@ -929,12 +931,8 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   const isPng = mime === 'image/png';
   const largeOk = isPng && (await instanceAcceptsLargePng(inst));
   const limit = isPng && !largeOk ? PASTE_IMAGE_PNG_MAX : MAX_PASTE_IMAGE_BYTES;
-  // octet-stream 不再整体缓冲（见 upload.ts）：先按声明长度拒绝超限，再按上限读入内存
   if ((declaredLength(req) ?? 0) > limit) {
-    if (isPng && !largeOk) {
-      return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big', outcome: 'not-started' });
-    }
-    return reply.code(413).send({ error: '图片过大', outcome: 'not-started' });
+    return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big', outcome: 'not-started' });
   }
   try {
     const body = await readBody(req, limit);

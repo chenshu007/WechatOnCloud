@@ -596,6 +596,8 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
   await removeInstanceContainer(inst, purge);
   removeInstanceRecord(id);
   controlHolders.delete(id);
+  currentViewers.delete(id);
+  supersededViewers.delete(id);
   return { ok: true };
 });
 
@@ -774,6 +776,8 @@ app.post('/api/instances/:id/control/beat', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const sup = supersededBy(id, viewerOf(req));
+  if (sup) return reply.code(409).send(supersededBusy(sup));
   const now = Date.now();
   const h = controlHolders.get(id);
   if (!h || now - h.at > CONTROL_TTL || h.userId === u.id) {
@@ -789,9 +793,10 @@ app.get('/api/instances/:id/control', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const superseded = supersededBy(id, viewerOf(req));
   const h = controlHolders.get(id);
-  if (!h || Date.now() - h.at > CONTROL_TTL) return { free: true, mine: false, holder: null };
-  return { free: false, mine: h.userId === u.id, holder: h.username };
+  if (!h || Date.now() - h.at > CONTROL_TTL) return { free: true, mine: false, holder: null, superseded };
+  return { free: false, mine: h.userId === u.id, holder: h.username, superseded };
 });
 
 // 主动接管（"申请控制"）：强制把操作权抢过来。
@@ -800,13 +805,72 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const sup = supersededBy(id, viewerOf(req));
+  if (sup) return reply.code(409).send(supersededBusy(sup));
   controlHolders.set(id, { userId: u.id, username: u.username, at: Date.now() });
   return { mine: true, holder: u.username };
 });
 
-// 操作控制权门禁（移植自上游 4f8c0ec）：输入条/按键/粘贴图片同样受控制权约束；空闲或本人持有时自动续约，
-// 他人持有时返回 409，避免只读方通过输入接口向正在操作的桌面送字。
-function requireControl(id: string, u: User, reply: any, extra?: Record<string, unknown>): boolean {
+// ---------- 单连接：同一实例同一时间只在一处显示（移植上游 3642608） ----------
+// KasmVNC 的编码缓存（EncCache）只在 ≥2 条连接同时在线时启用并存在内存泄漏（kasmtech/KasmVNC#371），
+// 多连接也容易引发双 ws 卡死。新页面连上即接管并断开旧页面；被接管页面的自动重连与输入请求一律 409，
+// 前端显示「已在别处打开 · 在这里继续使用」，避免两边互踢。
+type Viewer = { id: string; userId: string; username: string; sockets: Set<Socket> };
+type Superseded = { by: string; at: number };
+const currentViewers = new Map<string, Viewer>();
+const supersededViewers = new Map<string, Map<string, Superseded>>();
+const VIEWER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const SUPERSEDED_KEEP = 32;
+
+function viewerOf(req: FastifyRequest): string | null {
+  const v = req.headers['x-woc-viewer'] ?? (req.query as any)?.v;
+  const s = Array.isArray(v) ? v[0] : v;
+  return typeof s === 'string' && VIEWER_ID_RE.test(s) ? s : null;
+}
+function supersededBy(instId: string, viewer: string | null): Superseded | null {
+  return (viewer && supersededViewers.get(instId)?.get(viewer)) || null;
+}
+const supersededBusy = (s: Superseded) => ({
+  error: `「${s.by}」已在别处打开这个实例，这个页面不能再操作；要在这里用，请点「在这里继续使用」`,
+  code: 'superseded',
+});
+
+function deviceLabel(ua: string | undefined): string {
+  const s = ua || '';
+  const os = /iPhone/.test(s) ? 'iPhone' : /iPad/.test(s) ? 'iPad' : /Android/.test(s) ? 'Android'
+    : /Macintosh|Mac OS X/.test(s) ? 'Mac' : /Windows/.test(s) ? 'Windows' : /Linux/.test(s) ? 'Linux' : '';
+  const br = /Edg\//.test(s) ? 'Edge' : /Firefox\//.test(s) ? 'Firefox' : /Chrome\//.test(s) ? 'Chrome' : /Safari\//.test(s) ? 'Safari' : '';
+  return [os, br].filter(Boolean).join(' · ') || '另一台设备';
+}
+
+function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket): void {
+  let cur = currentViewers.get(instId);
+  if (!cur || cur.id !== viewer) {
+    if (cur) {
+      let m = supersededViewers.get(instId);
+      if (!m) supersededViewers.set(instId, (m = new Map()));
+      m.set(cur.id, { by: `${u.username}（${device}）`, at: Date.now() });
+      if (m.size > SUPERSEDED_KEEP) m.delete(m.keys().next().value!);
+      for (const s of cur.sockets) s.destroy();
+      appendInstanceLog(instId, `[vnc] ${u.username}（${device}）打开了桌面，接管了 ${cur.username} 的页面（同一实例同一时间只在一处显示）`);
+    }
+    cur = { id: viewer, userId: u.id, username: u.username, sockets: new Set() };
+    currentViewers.set(instId, cur);
+    controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
+  }
+  const c = cur;
+  c.sockets.add(socket);
+  socket.once('close', () => c.sockets.delete(socket));
+}
+
+// 操作控制权门禁（移植自上游 4f8c0ec + 3642608）：输入条/按键/粘贴图片同样受控制权和单连接约束；
+// 已被别处接管的页面一律拒绝，空闲或本人持有时自动续约，他人持有时返回 409。
+function requireControl(id: string, u: User, req: FastifyRequest, reply: any, extra?: Record<string, unknown>): boolean {
+  const sup = supersededBy(id, viewerOf(req));
+  if (sup) {
+    reply.code(409).send({ ...supersededBusy(sup), ...extra });
+    return false;
+  }
   const now = Date.now();
   const h = controlHolders.get(id);
   if (h && now - h.at <= CONTROL_TTL && h.userId !== u.id) {
@@ -823,7 +887,7 @@ app.post('/api/instances/:id/type', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  if (!requireControl(id, u, reply)) return;
+  if (!requireControl(id, u, req, reply)) return;
   const { text, focusChat, send } = (req.body as any) ?? {};
   if (!text || typeof text !== 'string' || text.length > 500) return reply.code(400).send({ error: '文字为空或过长' });
   try {
@@ -855,7 +919,7 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例', outcome: 'not-started' });
-  if (!requireControl(id, u, reply, { outcome: 'not-started' })) return;
+  if (!requireControl(id, u, req, reply, { outcome: 'not-started' })) return;
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在', outcome: 'not-started' });
   const mime = String((req.query as any)?.type || '').toLowerCase();
@@ -896,7 +960,7 @@ app.post('/api/instances/:id/key', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  if (!requireControl(id, u, reply)) return;
+  if (!requireControl(id, u, req, reply)) return;
   const { key } = (req.body as any) ?? {};
   if (!key || typeof key !== 'string') return reply.code(400).send({ error: '按键名为空' });
   try {
@@ -1658,6 +1722,24 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
     return;
   }
   const inst = findInstance(parsed.id)!;
+  // 桌面连接（/websockify）带着页面的查看者标识（woc_viewer，见「单连接」）：取出来、从转发地址里去掉。
+  // 已被别处接管的页面（它的 noVNC 在自动重连）直接 409 拒绝，免得把正在用的那一处踢掉；音频桥等其它 ws 不参与。
+  let viewer: string | null = null;
+  const isVnc = parsed.rest.startsWith('/websockify');
+  if (isVnc) {
+    const q = new URL(parsed.rest, 'http://x');
+    const v = q.searchParams.get('woc_viewer');
+    q.searchParams.delete('woc_viewer');
+    parsed.rest = q.pathname + q.search;
+    viewer = v && VIEWER_ID_RE.test(v) ? v : null;
+    if (supersededBy(inst.id, viewer)) {
+      if (shouldLogVncReject(inst.id, 'SUPERSEDED')) {
+        appendInstanceLog(inst.id, '[vnc] 已被别处接管的页面在自动重连，已拒绝（该页面会提示「在这里继续使用」）');
+      }
+      socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+  }
   req.url = parsed.rest;
   (req as any)._wocAuth = basicAuth(inst);
   (req as any)._wocInstId = inst.id;
@@ -1665,6 +1747,8 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   // 与实例容器内 KasmVNC 的 "got client connection" 按时间对齐，即可看出卡在哪一段。
   const ip = (req.socket && req.socket.remoteAddress) || '?';
   const uname = (u as any).username || '?';
+  // 没带标识的（面板升级前打开、还没刷新的旧页面）每条连接当一个新页面：能接管，但挡不住它重连
+  if (isVnc) attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket);
   appendInstanceLog(inst.id, `[vnc] 连接尝试 user=${uname} ip=${ip}`);
   const t0 = Date.now();
   socket.on('close', () => appendInstanceLog(inst.id, `[vnc] 连接关闭（持续 ${Math.round((Date.now() - t0) / 1000)}s）`));

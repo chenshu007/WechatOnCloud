@@ -67,6 +67,26 @@ export interface MemLimits {
 export interface InstanceWithStatus extends PanelInstance {
   runtime: RuntimeState;
   wechat: WechatStatus;
+  provision?: ProvisionInfo; // 容器还没建成时才有（移植上游 1f04426，#129）
+}
+
+export interface ProvisionInfo {
+  state: 'creating' | 'failed';
+  since?: number;
+  step?: 'pulling' | 'container';
+  downloadedMB?: number;
+  totalMB?: number;
+  at?: string;
+  error?: string;
+  hint?: string;
+}
+const fmtMB = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+export function provisionProgressText(p: ProvisionInfo): string {
+  if (p.step !== 'pulling') return '正在创建容器…';
+  const got = p.downloadedMB || 0;
+  const total = p.totalMB || 0;
+  if (!got) return '正在拉取实例镜像（首次约 1~2GB，连接镜像源中…）';
+  return `正在拉取实例镜像 · 已下载 ${fmtMB(got)}${total > got ? ` / ${fmtMB(total)}` : ''}`;
 }
 
 export interface VolEntry {
@@ -260,7 +280,7 @@ export const api = {
   // 微信实例
   listInstances: () => req<{ instances: InstanceWithStatus[] }>('/api/instances'),
   createInstance: (name: string, allowedUserIds: string[] = [], reuseVolume?: string, appType: AppType = 'wechat') =>
-    req<{ instance: PanelInstance }>('/api/admin/instances', {
+    req<{ instance: PanelInstance; started?: boolean }>('/api/admin/instances', {
       method: 'POST',
       body: JSON.stringify({ name, allowedUserIds, reuseVolume: reuseVolume || undefined, appType }),
     }),
@@ -298,7 +318,7 @@ export const api = {
   },
   instanceWechatInstall: (id: string) => req(`/api/admin/instances/${id}/wechat/install`, { method: 'POST' }),
   instanceWechatUpdate: (id: string) => req(`/api/admin/instances/${id}/wechat/update`, { method: 'POST' }),
-  instanceStart: (id: string) => req(`/api/admin/instances/${id}/start`, { method: 'POST' }),
+  instanceStart: (id: string) => req<{ ok: boolean; started?: boolean }>(`/api/admin/instances/${id}/start`, { method: 'POST' }),
   instanceStop: (id: string) => req(`/api/admin/instances/${id}/stop`, { method: 'POST' }),
   instanceRestart: (id: string) => req(`/api/admin/instances/${id}/restart`, { method: 'POST' }),
   instanceUpgrade: (id: string) => req(`/api/admin/instances/${id}/upgrade`, { method: 'POST' }),

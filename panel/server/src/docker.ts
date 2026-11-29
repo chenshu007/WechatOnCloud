@@ -371,25 +371,100 @@ function envList(inst: Instance): string[] {
   return env;
 }
 
-// 确保微信镜像在本地存在；缺失则从 GHCR 拉取（首次新建实例时镜像通常还没拉过）。
-async function ensureImage(): Promise<void> {
+// 确保微信镜像在本地存在；缺失则从镜像源拉取（首次新建实例时镜像通常还没拉过）。
+// instId：拉取开始/结束同步记进实例持久日志（移植上游 1f04426，#129）。
+async function ensureImage(instId?: string): Promise<void> {
   try {
     await docker.getImage(WECHAT_IMAGE).inspect();
     return;
   } catch {
     /* 本地没有，下面拉取 */
   }
-  // 首次新建实例常卡在这一步（NAS 直连 docker.io 拉取超时，见 README）。这里前后都打日志：
-  // 若诊断包里只见"开始拉取"而无"完成/失败"，即可定位为拉取卡死。
   appendPanelLog('INFO', `本地无实例镜像 ${WECHAT_IMAGE}，开始拉取（首次较慢；NAS 直连 docker.io 可能超时）…`);
+  if (instId) appendInstanceLog(instId, `本地没有实例镜像，开始拉取 ${WECHAT_IMAGE}（约 1~2GB，首次较慢）`);
   const t0 = Date.now();
   try {
     await pullImage();
     appendPanelLog('INFO', `实例镜像拉取完成 ${WECHAT_IMAGE}（耗时 ${Math.round((Date.now() - t0) / 1000)}s）`);
+    if (instId) appendInstanceLog(instId, `实例镜像拉取完成（耗时 ${Math.round((Date.now() - t0) / 1000)}s）`);
   } catch (e: any) {
     appendPanelLog('ERROR', `实例镜像拉取失败 ${WECHAT_IMAGE}（耗时 ${Math.round((Date.now() - t0) / 1000)}s）：${e?.message || e}`);
-    throw e;
+    throw provisionError('pull', e, WECHAT_IMAGE);
   }
+}
+
+// ---------- 创建失败的人话（移植上游 1f04426，#129） ----------
+export type ProvisionStage = 'pull' | 'volume' | 'create' | 'start';
+export class ProvisionError extends Error {
+  constructor(
+    readonly stage: ProvisionStage,
+    readonly summary: string,
+    readonly advice: string,
+    readonly raw: string,
+  ) {
+    super(`${summary}：${raw}`);
+  }
+}
+
+const STAGE_LABEL: Record<ProvisionStage, string> = {
+  pull: '拉取实例镜像失败',
+  volume: '准备数据目录失败',
+  create: '创建容器失败',
+  start: '启动容器失败',
+};
+
+function provisionError(stage: ProvisionStage, e: any, image = WECHAT_IMAGE): ProvisionError {
+  if (e instanceof ProvisionError) return e;
+  const raw = String(e?.message || e || '未知错误').trim();
+  const m = raw.toLowerCase();
+  const retry = '再点卡片上的「重试创建」';
+  let reason = '';
+  let advice = '';
+  if (/connect (econnrefused|enoent).*docker\.sock|econnrefused.*2375|socket hang up/.test(m)) {
+    reason = '面板连不上 Docker';
+    advice = `检查 docker.sock 是否挂进了面板容器（加固部署则看 socket-proxy 是否在运行），${retry}。`;
+  } else if (/no space left on device/.test(m)) {
+    reason = '宿主磁盘空间不足';
+    advice = `清理宿主磁盘（可先在「管理 → 系统」清掉残留的容器和数据卷），${retry}。`;
+  } else if (stage === 'pull') {
+    const pullTips =
+      `面板经 Docker 直连镜像源，NAS 界面里的「加速」一般管不到。任选其一后点「重试创建」：` +
+      `① 在 NAS 的 Docker 镜像页（或宿主 docker pull）手动拉取 ${image}，面板会直接复用；` +
+      `② 把 .env 的 WOC_IMAGE_PREFIX 换成能连上的源（如 ghcr.nju.edu.cn/gloridust），docker compose up -d 重建面板；` +
+      `③ 给 Docker 配镜像加速器（daemon.json 的 registry-mirrors）。`;
+    if (e?.stalled) {
+      reason = `${Math.round(PULL_STALL_MS / 60000)} 分钟没有任何下载进度，网络卡住了`;
+      advice = pullTips;
+    } else if (/toomanyrequests|rate limit/.test(m)) {
+      reason = '镜像源限流，拉取次数超限';
+      advice = `Docker Hub 对匿名拉取按出口 IP 限次。等一段时间再点「重试创建」，或把 .env 的 WOC_IMAGE_PREFIX 换成别的源，docker compose up -d 重建面板。`;
+    } else if (/manifest unknown|not found|does not exist|pull access denied|denied|unauthorized|no matching manifest/.test(m)) {
+      reason = /no matching manifest/.test(m) ? '镜像源上没有适合本机 CPU 架构的版本' : '镜像源上找不到这个镜像，或需要登录';
+      advice = `核对 .env 的 WOC_IMAGE_PREFIX / WOC_VERSION 有没有写错，或确认本地已构建 ${image} 后点「重试创建」。`;
+    } else {
+      reason = '连不上镜像源：网络受限、被墙或代理有问题';
+      advice = pullTips;
+    }
+  } else if (stage === 'volume') {
+    advice = `检查实例数据卷或宿主挂载目录权限与空间，${retry}。`;
+  } else if (/minimum memory limit/.test(m)) {
+    reason = 'WOC_INSTANCE_MEM_GB 设得太小';
+    advice = `把 .env 里的 WOC_INSTANCE_MEM_GB 调大（建议 3~4）或留空，docker compose up -d 重建面板后点「重试创建」。`;
+  } else if (/error gathering device information|no such file or directory/.test(m) && /\/dev\//.test(m)) {
+    reason = '指定的设备在宿主上不存在';
+    advice = `检查 .env 里的 WOC_VIDEO_DEVICES / WOC_DRI_DEVICES，改正或留空后 docker compose up -d 重建面板，${retry}。`;
+  } else if (/network .*not found/.test(m)) {
+    reason = '实例要接入的 Docker 网络不存在';
+    advice = `检查 .env 里的 WOC_DOCKER_NETWORK（留空即由面板自动处理），docker compose up -d 重建面板后点「重试创建」。`;
+  }
+  if (!advice) advice = '点卡片上的「重试创建」再试一次；仍然失败请在「管理 → 系统」导出诊断包排查。';
+  const summary = reason ? `${STAGE_LABEL[stage]}（${reason}）` : STAGE_LABEL[stage];
+  return new ProvisionError(stage, summary, advice, raw);
+}
+
+export function describeProvisionError(e: any): { summary: string; advice: string; raw: string } {
+  const pe = e instanceof ProvisionError ? e : provisionError('create', e);
+  return { summary: pe.summary, advice: pe.advice, raw: pe.raw };
 }
 
 // 创建并启动一个微信实例容器。若同名容器已存在则先移除（仅容器，不动卷）。
@@ -439,7 +514,7 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
       throw e;
     }
   } else {
-    await ensureImage();
+    await ensureImage(inst.id);
   }
   if (info) {
     // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
@@ -498,9 +573,13 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
   } else {
     (createOpts as any).MacAddress = mac;
   }
-  const container = await docker.createContainer(createOpts);
+  const container = await docker.createContainer(createOpts).catch((e) => {
+    throw provisionError('create', e);
+  });
   try {
-    await container.start();
+    await container.start().catch((e) => {
+      throw provisionError('start', e);
+    });
     appendInstanceLog(inst.id, '容器已启动');
     // 容器重建后恢复持久化的字体配置 / xsettingsd
     restoreFontFromVolume(inst).catch(() => {});
@@ -887,40 +966,94 @@ export async function wechatStatus(inst: Instance): Promise<WechatStatus> {
   }
 }
 
-// 拉取微信镜像（首次部署/更新镜像用）。返回拉取日志的最后状态。
-export async function pullImage(onProgress?: (line: any) => void): Promise<void> {
-  // 无进度超时：NAS 直连 docker.io 常卡死（拉取流僵住、永不结束），旧版会让"创建实例"请求无限 hang，
-  // 前端一直转圈、还删不掉（issue #99）。这里只要 N 分钟内没有任何进度就中止拉取，让创建带清晰错误快速失败、
-  // 用户可重试/删除。默认 5 分钟，WOC_PULL_STALL_MIN 可调。
-  const STALL_MS = 1000 * 60 * Math.max(2, Number(process.env.WOC_PULL_STALL_MIN) || 5);
+// 拉取微信镜像（并发合并 + 进度追踪 + Docker 29 containerd 停滞检测修复，移植上游 1f04426）。
+let pullInFlight: Promise<void> | null = null;
+export function pullImage(onProgress?: (line: any) => void): Promise<void> {
+  if (pullInFlight) return pullInFlight;
+  pullInFlight = doPullImage(onProgress).finally(() => {
+    pullInFlight = null;
+    pullState = null;
+  });
+  return pullInFlight;
+}
+
+let pullState: { image: string; startedAt: number; layers: Map<string, { cur: number; total: number }> } | null = null;
+export function imagePullProgress(): { image: string; startedAt: number; downloadedMB: number; totalMB: number } | null {
+  if (!pullState) return null;
+  let cur = 0;
+  let total = 0;
+  for (const l of pullState.layers.values()) {
+    cur += l.cur;
+    total += l.total;
+  }
+  const mb = (b: number) => Math.round(b / 1048576);
+  return { image: pullState.image, startedAt: pullState.startedAt, downloadedMB: mb(cur), totalMB: mb(total) };
+}
+function trackPullEvent(ev: any): void {
+  if (!pullState || typeof ev?.id !== 'string') return;
+  const pd = ev.progressDetail || {};
+  const layer = pullState.layers.get(ev.id);
+  if (ev.status === 'Downloading' && Number(pd.total) > 0) {
+    pullState.layers.set(ev.id, { cur: Number(pd.current) || 0, total: Number(pd.total) });
+  } else if (layer && /^(Download complete|Verifying Checksum|Extracting|Pull complete)/.test(String(ev.status || ''))) {
+    layer.cur = layer.total;
+  }
+}
+
+const PULL_STALL_MS = 1000 * 60 * Math.max(2, Number(process.env.WOC_PULL_STALL_MIN) || 5);
+
+async function doPullImage(onProgress?: (line: any) => void): Promise<void> {
+  pullState = { image: WECHAT_IMAGE, startedAt: Date.now(), layers: new Map() };
   return await new Promise((resolve, reject) => {
-    docker.pull(WECHAT_IMAGE, (err: any, stream: NodeJS.ReadableStream) => {
-      if (err) return reject(err);
-      let done = false;
-      let timer: ReturnType<typeof setTimeout>;
-      const finish = (e: any) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        e ? reject(e) : resolve();
-      };
-      const arm = () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          try {
-            (stream as any).destroy?.();
-          } catch {
-            /* ignore */
-          }
-          finish(new Error(`拉取镜像 ${Math.round(STALL_MS / 60000)} 分钟无进度，判定网络卡死并中止（建议配置国内镜像源或预拉取，详见 README）`));
-        }, STALL_MS);
-      };
+    const ac = new AbortController();
+    let stream: any = null;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const finish = (e: any) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      e ? reject(e) : resolve();
+    };
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        ac.abort();
+        try {
+          stream?.destroy?.();
+        } catch {
+          /* ignore */
+        }
+        finish(
+          Object.assign(new Error(`拉取镜像 ${Math.round(PULL_STALL_MS / 60000)} 分钟无进度，判定网络卡死并中止（建议配置国内镜像源或预拉取，详见 README）`), {
+            stalled: true,
+          }),
+        );
+      }, PULL_STALL_MS);
+    };
+    // 发出请求即开始计时（防止守护进程拿不到清单时回调永不来）；并用 abortSignal 取消拉取。
+    arm();
+    docker.pull(WECHAT_IMAGE, { abortSignal: ac.signal }, (err: any, s?: NodeJS.ReadableStream) => {
+      if (done) {
+        (s as any)?.destroy?.();
+        return;
+      }
+      if (err || !s) return finish(err || new Error('Docker 没有返回拉取进度'));
+      stream = s;
       arm();
+      // 只有某层的状态或已下载字节数真的变化才算进展（修复 Docker 29 containerd 僵住仍高频重发相同 Downloading 事件）。
+      const lastByLayer = new Map<string, string>();
       docker.modem.followProgress(
-        stream,
+        s,
         (e: any) => finish(e),
         (ev: any) => {
-          arm(); // 每有进度就重置超时
+          const id = String(ev?.id ?? '');
+          const key = `${ev?.status ?? ''}|${ev?.progressDetail?.current ?? ''}`;
+          if (lastByLayer.get(id) !== key) {
+            lastByLayer.set(id, key);
+            arm();
+          }
+          trackPullEvent(ev);
           onProgress?.(ev);
         },
       );

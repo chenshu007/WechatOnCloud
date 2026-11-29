@@ -33,6 +33,8 @@ import {
   renameInstance,
   setInstanceIcon,
   setInstanceUsers,
+  setInstanceCreateError,
+  requireSupportedApp,
   publicInstance,
   APP_TYPES,
   type AppType,
@@ -48,6 +50,8 @@ import {
   isFromInstanceNetwork,
   ensureRunning,
   runInstance,
+  describeProvisionError,
+  imagePullProgress,
   stopInstance,
   upgradeInstance,
   removeInstance as removeInstanceContainer,
@@ -420,11 +424,50 @@ app.get('/api/instances', async (req, reply) => {
     visible.map(async (pub) => {
       const inst = findInstance(pub.id)!;
       const [runtime, wx] = await Promise.all([instanceRuntime(inst), wechatStatus(inst)]);
-      return { ...pub, runtime, wechat: wx };
+      const provision = provisionView(inst, runtime, u.role === 'admin');
+      return { ...pub, runtime, wechat: wx, ...(provision ? { provision } : {}) };
     }),
   );
   return { instances: out };
 });
+
+// ---------- 创建实例（后台进行，移植上游 1f04426，#129） ----------
+const provisioning = new Map<string, number>();
+const PENDING_CREATE = {
+  summary: '上次创建没有完成（创建途中面板重启了）',
+  advice: '点卡片上的「重试创建」即可，数据不受影响。',
+};
+function startProvision(inst: Instance, what: '创建' | '重试创建'): void {
+  if (provisioning.has(inst.id)) return;
+  provisioning.set(inst.id, Date.now());
+  setInstanceCreateError(inst.id, PENDING_CREATE);
+  appendInstanceLog(inst.id, `开始${what}容器（本地没有实例镜像时会先拉取，首次可能要几分钟）`);
+  void (async () => {
+    try {
+      await runInstance(inst);
+      setInstanceCreateError(inst.id, null);
+      appendPanelLog('INFO', `${what}实例「${inst.name}」(id=${inst.id}) 成功`);
+    } catch (e: any) {
+      const d = describeProvisionError(e);
+      setInstanceCreateError(inst.id, d);
+      appendInstanceLog(inst.id, `${what}失败：${d.summary}\n  怎么办：${d.advice}\n  原始错误：${d.raw}`);
+      appendPanelLog('ERROR', `${what}实例「${inst.name}」(id=${inst.id}) 失败：${d.summary}：${d.raw}`);
+    } finally {
+      provisioning.delete(inst.id);
+    }
+  })();
+}
+function provisionView(inst: Instance, runtime: string, admin: boolean) {
+  const since = provisioning.get(inst.id);
+  if (since) {
+    const pull = imagePullProgress();
+    return pull
+      ? { state: 'creating' as const, since, step: 'pulling' as const, downloadedMB: pull.downloadedMB, totalMB: pull.totalMB }
+      : { state: 'creating' as const, since, step: 'container' as const };
+  }
+  if (!inst.createError || runtime !== 'missing') return null;
+  return { state: 'failed' as const, at: inst.createErrorAt, ...(admin ? { error: inst.createError, hint: inst.createErrorHint } : {}) };
+}
 
 // 用户自助「卡死自愈」：当客户端检测到 VNC 多次干净重连仍连不上（多半是实例 KasmVNC 的 ws 接收器卡死——
 // nginx 仍能serve 静态页让 noVNC 显示"正在连接"，但新 ws 永远 accept 不了，刷新/重启面板都无效、只能重启容器），
@@ -497,15 +540,9 @@ app.post('/api/admin/instances', async (req, reply) => {
     `创建实例「${inst.name}」(${type}, id=${inst.id}) by ${admin.username}${reuseVolumeName ? ` · 复用卷 ${reuseVolumeName}` : ''} → 开始创建容器（镜像缺失会自动拉取，首次较慢）`,
   );
   appendInstanceLog(inst.id, `实例创建（${type}）by ${admin.username}`);
-  try {
-    await runInstance(inst);
-  } catch (e: any) {
-    removeInstanceRecord(inst.id); // 容器起不来则回滚登记
-    appendPanelLog('ERROR', `创建实例「${inst.name}」(id=${inst.id}) 失败：${e?.message || e}`);
-    return reply.code(500).send({ error: '创建容器失败：' + (e?.message || e) });
-  }
-  appendPanelLog('INFO', `创建实例「${inst.name}」(id=${inst.id}) 成功`);
-  return { instance: publicInstance(inst) };
+  // 不再同步等容器建好、失败也不再回滚登记（#129）：后台创建，失败时卡片显示原因 + 重试
+  startProvision(inst, '创建');
+  return { instance: publicInstance(inst), started: true };
 });
 
 // 列出"未被任何实例引用的 woc-data-* 数据卷"。删除实例时默认保留卷（聊天记录），但 panel 里
@@ -641,6 +678,9 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
   const purge = (req.query as any)?.purge === '1' || (req.query as any)?.purge === 'true';
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (provisioning.has(id)) {
+    return reply.code(409).send({ error: '实例正在创建，请等它结束后再删除（拉取卡住时几分钟内会自动判定失败）' });
+  }
   appendPanelLog('INFO', `删除实例「${inst.name}」(id=${id})${purge ? ' · 同时清除数据卷' : ' · 保留数据卷'}`);
   await removeInstanceContainer(inst, purge);
   removeInstanceRecord(id);
@@ -677,6 +717,17 @@ app.post('/api/admin/instances/:id/start', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  try {
+    requireSupportedApp(inst);
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '不支持的应用类型' });
+  }
+  if (provisioning.has(inst.id)) return { ok: true, started: true };
+  if ((await instanceRuntime(inst)) === 'missing') {
+    appendPanelLog('INFO', `重新创建实例「${inst.name}」(id=${inst.id}) 的容器`);
+    startProvision(inst, '重试创建');
+    return { ok: true, started: true };
+  }
   try {
     await ensureRunning(inst);
     appendPanelLog('INFO', `启动实例「${inst.name}」(id=${inst.id})`);
@@ -1827,8 +1878,17 @@ for (const pub of listInstances()) {
     app.log.info(`[instance] WOC_BOOT_NO_AUTOSTART：启动时跳过实例 ${pub.id}，保持其当前状态`);
     continue;
   }
+  const inst = findInstance(pub.id)!;
+  if (inst.createError) {
+    if ((await instanceRuntime(inst)) === 'missing') {
+      appendPanelLog('WARN', `实例「${inst.name}」(id=${inst.id}) 上次创建没成功（${inst.createError}），启动时不自动重试，等管理员在卡片上点「重试创建」`);
+      if (inst.createError === PENDING_CREATE.summary) appendInstanceLog(inst.id, `${PENDING_CREATE.summary}，等管理员点「重试创建」`);
+      continue;
+    }
+    setInstanceCreateError(inst.id, null);
+  }
   try {
-    await ensureRunning(findInstance(pub.id)!);
+    await ensureRunning(inst);
   } catch (e: any) {
     app.log.warn(`[instance] 启动实例 ${pub.id} 失败: ${e?.message || e}`);
   }

@@ -30,6 +30,7 @@ services:
       - WOC_DOCKER_NETWORK=${WOC_DOCKER_NETWORK:-}
       - WOC_INSTANCE_NETWORK=${WOC_INSTANCE_NETWORK:-}
       - WOC_INSTANCE_MEM_GB=${WOC_INSTANCE_MEM_GB:-}
+      - WOC_INSTANCE_MEM_SWAP_GB=${WOC_INSTANCE_MEM_SWAP_GB:-}
       - WOC_INSTANCE_MEM_SOFT_MB=${WOC_INSTANCE_MEM_SOFT_MB:-1500}
       - WOC_INSTANCE_MEM_HARD_MB=${WOC_INSTANCE_MEM_HARD_MB:-2500}
       - WOC_WATCHDOG_INTERVAL_SEC=${WOC_WATCHDOG_INTERVAL_SEC:-300}
@@ -66,9 +67,16 @@ services:
     ports:
       - "${WOC_HTTP_PORT:-36080}:8080"   # 面板 = 唯一对外入口
 
+    # 限制面板容器常驻内存（留空 memswap_limit，以便宿主开启 ZRAM 时保留换出缓冲，避免诊断/备份尖峰 OOM）
+    mem_limit: 256m
+
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
-      interval: 30s
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3 && head -n1 <&3 | grep -q " 200 "'
+      interval: 60s
       timeout: 5s
       retries: 3
       start_period: 15s

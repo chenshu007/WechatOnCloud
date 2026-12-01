@@ -38,7 +38,7 @@
 #   Type=oneshot
 #   ExecStart=/usr/local/sbin/woc-zram-reclaim.sh
 #   # Optional tuning:
-#   # Environment=RECLAIM_AMOUNT=256M MIN_ZRAM_FREE_MIB=512 MAX_IDLE_CPU_PCT=10
+#   # Environment=RECLAIM_AMOUNT=256M MIN_ZRAM_FREE_MIB=512 MAX_IDLE_CPU_PCT=25
 #   EOF
 #
 #   sudo tee /etc/systemd/system/woc-zram-reclaim.timer >/dev/null <<'EOF'
@@ -70,7 +70,10 @@ CONTAINER_PREFIX="${CONTAINER_PREFIX:-woc-wx-}"
 RECLAIM_AMOUNT="${RECLAIM_AMOUNT:-256M}"
 MIN_ZRAM_FREE_MIB="${MIN_ZRAM_FREE_MIB:-512}"
 MIN_CONTAINER_SWAP_FREE_MIB="${MIN_CONTAINER_SWAP_FREE_MIB:-64}"
-MAX_IDLE_CPU_PCT="${MAX_IDLE_CPU_PCT:-10}"
+# Idle WeChat + openbox/autostart loops typically sit around 14-15% of one core
+# (usage_usec-based percentage), so 25% fits the real idle baseline while still
+# skipping active desktop interaction / media playback.
+MAX_IDLE_CPU_PCT="${MAX_IDLE_CPU_PCT:-25}"
 CPU_SAMPLE_SEC="${CPU_SAMPLE_SEC:-2}"
 PANEL_URL="${PANEL_URL:-}"
 PANEL_COOKIE="${PANEL_COOKIE:-}"
@@ -89,7 +92,7 @@ Environment overrides:
   RECLAIM_AMOUNT               Per-run reclaim target per container (default: 256M)
   MIN_ZRAM_FREE_MIB            Minimum free ZRAM required to proceed (default: 512)
   MIN_CONTAINER_SWAP_FREE_MIB  Minimum remaining container swap headroom (default: 64)
-  MAX_IDLE_CPU_PCT             Skip container if CPU % exceeds this (default: 10)
+  MAX_IDLE_CPU_PCT             Skip container if CPU % exceeds this (default: 25; fits WeChat+autostart ~14-15% idle baseline)
   CPU_SAMPLE_SEC               Seconds to sample cgroup cpu.stat (default: 2)
   PANEL_URL                    Optional panel base URL (e.g. http://127.0.0.1:36080)
   PANEL_COOKIE                 Optional panel session cookie (e.g. woc_sess=...)

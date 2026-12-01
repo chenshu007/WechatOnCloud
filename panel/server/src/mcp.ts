@@ -115,6 +115,7 @@ export interface McpDeps {
   activeVncViewerCount: (id: string) => number;
   getControlLock: (id: string) => ControlLockInfo;
   hasActiveSession: (id: string) => boolean;
+  onInstanceActivity?: (id: string) => void;
   draftTtlMs?: number;
   editorMaxDiffPixels?: number | null;
   confirmMaxSamples?: number;
@@ -616,6 +617,14 @@ class DraftStore {
     }
     return count;
   }
+
+  hasPendingForInstance(instanceId: string): boolean {
+    this.prune(this.now());
+    for (const entry of this.entries.values()) {
+      if (entry.instanceId === instanceId) return true;
+    }
+    return false;
+  }
 }
 
 // ---------- Sliding-Window Write Rate Limiter ----------
@@ -970,6 +979,9 @@ function createMcpServer(deps: McpDeps, state: McpRuntimeState): Server {
         : {};
     const t0 = state.now();
     let logInstanceId = '-';
+    if (typeof args.instance_id === 'string' && args.instance_id.trim()) {
+      deps.onInstanceActivity?.(args.instance_id.trim());
+    }
     const isWriteTool =
       toolName === 'woc_click' ||
       toolName === 'woc_scroll' ||
@@ -2306,6 +2318,10 @@ function createMcpServer(deps: McpDeps, state: McpRuntimeState): Server {
         log(`[mcp] tool=${toolName} instanceId=${logInstanceId} durationMs=${state.now() - t0} ok=false error=${msg}`);
       }
       return jsonTextResult({ ok: false, error: msg }, true);
+    } finally {
+      if (logInstanceId !== '-') {
+        deps.onInstanceActivity?.(logInstanceId);
+      }
     }
   });
 
@@ -2320,14 +2336,17 @@ export function parseEditorMaxDiffEnv(raw: string | undefined): number | undefin
   return n <= MAX_EDITOR_MAX_DIFF_PIXELS ? n : 'invalid';
 }
 
-export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boolean; allowWrite: boolean } {
+export function registerMcp(
+  app: FastifyInstance,
+  deps: McpDeps,
+): { enabled: boolean; allowWrite: boolean; hasPendingDrafts: (instId: string) => boolean } {
   const token = (deps.authToken ?? process.env.MCP_AUTH_TOKEN ?? '').trim();
   const allowWrite = deps.allowWrite !== undefined ? deps.allowWrite === true : process.env.MCP_ALLOW_WRITE === '1';
   const log = deps.log ?? ((line: string) => console.log(line));
 
   if (!token) {
     log('[mcp] disabled (MCP_AUTH_TOKEN not set)');
-    return { enabled: false, allowWrite: false };
+    return { enabled: false, allowWrite: false, hasPendingDrafts: () => false };
   }
 
   const now = deps.now ?? (() => Date.now());
@@ -2427,5 +2446,9 @@ export function registerMcp(app: FastifyInstance, deps: McpDeps): { enabled: boo
       (allowWrite ? `, editorMaxDiffPixels=${editorMaxDiffPixels}, confirmFocusCheck=${confirmFocusCheck}` : '') +
       ')',
   );
-  return { enabled: true, allowWrite };
+  return {
+    enabled: true,
+    allowWrite,
+    hasPendingDrafts: (instId: string) => state.draftStore.hasPendingForInstance(instId),
+  };
 }

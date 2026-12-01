@@ -30,6 +30,11 @@ const ENABLE_GPU = process.env.WOC_ENABLE_GPU === '1';
 // 远程桌面全挂。同一内核下所有容器看到的 /proc/net/if_inet6 一致；也可用 WOC_DISABLE_IPV6=1 强制。
 const NO_IPV6 = /^(1|true|yes)$/i.test(process.env.WOC_DISABLE_IPV6 || '') || (process.platform === 'linux' && !existsSync('/proc/net/if_inet6'));
 
+// 可选禁用实例内音频（kclient + pulseaudio），默认关闭；设 WOC_DISABLE_AUDIO=1 时由容器内 nginx 直接提供 /vnc/ 静态页。
+export function isAudioDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^(1|true|yes)$/i.test((env.WOC_DISABLE_AUDIO || '').trim());
+}
+
 // 可选：给每个实例容器设内存上限（GiB）与额外 swap 额度（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
 // 默认 0 = 不限制内存（保持原行为）；当设置 WOC_INSTANCE_MEM_GB > 0 时，WOC_INSTANCE_MEM_SWAP_GB 默认 0（禁用 swap），
 // 若宿主开启 ZRAM，可设 WOC_INSTANCE_MEM_SWAP_GB=1~1.5 让冷页安全换入 ZRAM，Docker API 的 MemorySwap 为 RAM + Swap 总量。
@@ -383,6 +388,8 @@ function envList(inst: Instance): string[] {
   if (!ENABLE_GPU) env.push('DISABLE_DRI=1');
   // baseimage 的 init-nginx 同样只看是否已设置：设了就从 nginx 配置里删掉 `listen [::]`（#134）。
   if (NO_IPV6) env.push('DISABLE_IPV6=1');
+  // 可选禁用实例音频（kclient + pulseaudio），由容器内 04-woc-audio 令 nginx 直出 /vnc/ 静态文件。
+  if (isAudioDisabled()) env.push('WOC_DISABLE_AUDIO=1');
   // 透传 os 伪装开关给容器内的 00-woc-identity 钩子（决定是否把 /etc/os-release 改成 deepin）。
   env.push(`WOC_SPOOF_OS=${SPOOF_OS ? '1' : '0'}`);
   // v1.2.0 多应用：透传应用类型给 02-woc-app 钩子（写入 /config/.woc-app，autostart 据此启动）。
@@ -1278,6 +1285,7 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
     sys += '(未设WOC_INSTANCE_MEM_GB时不生效)';
   }
   sys += ` · GPU=${ENABLE_GPU ? '开' : '关(软件渲染)'}`;
+  sys += ` · 禁用音频(WOC_DISABLE_AUDIO)=${isAudioDisabled() ? '是' : '否'}`;
   sys += ` · 实例 nginx 仅 IPv4=${NO_IPV6 ? '是' : '否'}${process.env.WOC_DISABLE_IPV6 ? '（WOC_DISABLE_IPV6 强制）' : ''}\n`;
   sys += `内存自愈阈值(MiB): soft=${process.env.WOC_INSTANCE_MEM_SOFT_MB || '1500'} · hard=${process.env.WOC_INSTANCE_MEM_HARD_MB || '2500'}\n`;
   sys += `\n实例数: ${instances.length}\n`;
@@ -2583,6 +2591,43 @@ const WECHAT_WINDOW_INFO_SCRIPT = [
 export async function wechatWindowInfo(inst: Instance): Promise<WechatWindowInfo> {
   const out = await execCapture(inst, ['bash', '-c', WECHAT_WINDOW_INFO_SCRIPT], 'abc', 8000);
   return parseWechatWindowInfo(out);
+}
+
+// 在输入锁保护下检查当前 X11 分辨率；仅当大于目标尺寸（默认 1024x768）时执行 xrandr 缩屏。
+// 输入锁被占用（409）时安全跳过，绝不打断正在进行的 MCP 或桌面操作。
+export async function shrinkInstanceDisplayIfLarger(
+  inst: Instance,
+  targetWidth = 1024,
+  targetHeight = 768,
+): Promise<{ action: 'resized' | 'already-small' | 'busy'; from?: { width: number; height: number }; to?: { width: number; height: number } }> {
+  try {
+    return await withInstanceInputLock(inst, async () => {
+      const info = await wechatWindowInfo(inst);
+      if (info.displayWidth <= targetWidth && info.displayHeight <= targetHeight) {
+        return {
+          action: 'already-small' as const,
+          from: { width: info.displayWidth, height: info.displayHeight },
+        };
+      }
+      const display = /^:[0-9]+(\.[0-9]+)?$/.test(info.display || '') ? info.display : ':1';
+      const script = [
+        'set -eu',
+        `export DISPLAY=${display}`,
+        `xrandr -s ${targetWidth}x${targetHeight}`,
+      ].join('\n');
+      await execCapture(inst, ['bash', '-c', script], 'abc', 8000);
+      return {
+        action: 'resized' as const,
+        from: { width: info.displayWidth, height: info.displayHeight },
+        to: { width: targetWidth, height: targetHeight },
+      };
+    });
+  } catch (e: any) {
+    if (e instanceof PasteError && e.statusCode === 409) {
+      return { action: 'busy' as const };
+    }
+    throw e;
+  }
 }
 
 // 收集 docker exec 多路复用流中的原始 stdout 字节（供 execCaptureBuffer 使用并可独立单测）。

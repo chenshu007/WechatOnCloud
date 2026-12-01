@@ -92,7 +92,11 @@ RUN set -eux; \
 
 ENV LANG=zh_CN.UTF-8 \
     LC_ALL=zh_CN.UTF-8 \
-    LIBGL_ALWAYS_SOFTWARE=1
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
+    LP_NUM_THREADS=1 \
+    NO_AT_BRIDGE=1
 
 # 改 KasmVNC 1.5.x web 客户端（Vite 打包的 assets/ui-*.js）：
 #  (1) 默认开启 IME 输入模式
@@ -102,13 +106,32 @@ COPY woc-www-patch.sh /woc/
 RUN chmod 755 /woc/woc-www-patch.sh && /woc/woc-www-patch.sh
 
 # KasmVNC 不再去取 image/png 剪贴板（移植上游 4436fe1，#165「大于 1M 的图片粘贴卡死」）；
-# 同时改 -NeverShared（移植上游 3642608）：同一实例同一时间只保留一条桌面连接，避免 KasmVNC#371 多连接编码缓存泄漏与双 ws 卡死。
+# 同时改 -NeverShared（移植上游 3642608）：同一实例同一时间只保留一条桌面连接，避免 KasmVNC#371 多连接编码缓存泄漏与双 ws 卡死；
+# 并将 -RectThreads 0 改为 -RectThreads 1，避免在多核 NAS 上起大量编码线程与额外内存池。
 RUN f=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
     grep -q -- '-DLP_ClipTypes' "$f" || sed -i 's|/usr/local/bin/Xvnc \$DISPLAY \\|/usr/local/bin/Xvnc $DISPLAY -DLP_ClipTypes text/html \\|' "$f"; \
     sed -i 's/-AlwaysShared/-NeverShared/' "$f"; \
+    sed -i 's/-RectThreads 0/-RectThreads 1/' "$f"; \
     grep -q -- '/usr/local/bin/Xvnc \$DISPLAY -DLP_ClipTypes text/html \\' "$f"; \
     grep -q -- '-NeverShared \\' "$f"; \
-    ! grep -q -- '-AlwaysShared' "$f"
+    ! grep -q -- '-AlwaysShared' "$f"; \
+    grep -q -- '-RectThreads 1' "$f"; \
+    ! grep -q -- '-RectThreads 0' "$f"
+
+# 限制容器内 nginx 为单 worker（默认 auto 在 8 核 NAS 上会起 8 个 worker，多占十几 MiB RSS）。
+RUN set -eux; \
+    f=/etc/nginx/nginx.conf; \
+    sed -i 's/^[[:space:]]*worker_processes[[:space:]]\+auto;/worker_processes 1;/' "$f"; \
+    grep -Eq '^[[:space:]]*worker_processes[[:space:]]+1;' "$f"
+
+# 可选禁用音频（WOC_DISABLE_AUDIO=1，默认 0）：让 svc-kclient 与 svc-pulseaudio 直接驻留 sleep infinity
+# （与 base 镜像中 svc-cron/svc-docker 一致，~0.4 MiB），避免起 Node kclient 与 PulseAudio，
+# 且避免 svc-kclient 在禁用 pulseaudio 时死等 /defaults/pid。配合 04-woc-audio 让 nginx 直出 /vnc/。
+RUN set -eux; \
+    for f in /etc/s6-overlay/s6-rc.d/svc-kclient/run /etc/s6-overlay/s6-rc.d/svc-pulseaudio/run; do \
+      grep -q 'WOC_DISABLE_AUDIO' "$f" || sed -i '1a if [ "${WOC_DISABLE_AUDIO:-0}" = "1" ]; then exec sleep infinity; fi' "$f"; \
+      grep -q 'WOC_DISABLE_AUDIO' "$f"; \
+    done
 
 # Openbox 默认把所有窗口强制最大化。微信小程序窗口（WeChatAppEx 进程，无 WM_CLASS）被拉成整屏后，
 # 小程序按 rpx 随窗口宽度等比放大，元件变得巨大（用电脑浏览器连也像手机缩放）。
@@ -149,6 +172,10 @@ RUN chmod 755 /custom-cont-init.d/02-woc-app
 # 启动钩子（03）：清掉非正常退出（断电 / 强杀）残留的 X 显示锁，否则 Xvnc 可能误判显示被占用而起不来（上游 54f80e1）。
 COPY woc-xlock.sh /custom-cont-init.d/03-woc-xlock
 RUN chmod 755 /custom-cont-init.d/03-woc-xlock
+
+# 启动钩子（04）：WOC_DISABLE_AUDIO=1 时改写 nginx 令 /vnc/ 直出静态文件、/audio/ 返回 503；未开启时不改 nginx。
+COPY woc-audio.sh /custom-cont-init.d/04-woc-audio
+RUN chmod 755 /custom-cont-init.d/04-woc-audio
 
 # 桌面会话入口：停止容器时先让应用正常退出，再让 s6 去停 Xvnc（上游 85a9730）。
 # S6_SERVICES_GRACETIME 给应用正常退出留足时间；面板 STOP_GRACE_SEC=15 比它长。

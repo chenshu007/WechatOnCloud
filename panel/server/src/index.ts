@@ -86,6 +86,7 @@ import {
   removeContainerById,
   instanceMemoryMB,
   instanceHttpHealthy,
+  shrinkInstanceDisplayIfLarger,
   regenInstanceMachineId,
   listVolume,
   volMkdir,
@@ -120,6 +121,7 @@ import { GiB, MiB, declaredLength, readBody, receiveFile, spoolUpload, cleanSpoo
 import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, pruneOldLogs, filterSince, rangeToMs, DIAG_RANGES } from './logs.js';
 import { createVncRejectLimiter, type VncRejectReason } from './vnc-reject.js';
 import { createStuckHealer } from './stuck-heal.js';
+import { createIdleDisplayShrinker, parseIdleResizeSec } from './idle-resize.js';
 import { registerMcp } from './mcp.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -870,6 +872,20 @@ app.get('/api/instances/:id/download', async (req, reply) => {
 const CONTROL_TTL = 10_000; // ms：超过则视为已空闲，可被接管
 const controlHolders = new Map<string, { userId: string; username: string; at: number }>();
 
+const IDLE_RESIZE_SEC = parseIdleResizeSec(process.env.WOC_IDLE_RESIZE_SEC);
+let mcpHasPendingDrafts: (instId: string) => boolean = () => false;
+const idleShrinker = createIdleDisplayShrinker({
+  idleSec: IDLE_RESIZE_SEC,
+  activeVncViewerCount: (id) => activeVncViewerCount(id),
+  hasActiveSession: (id) => hasActiveSession(id),
+  hasPendingDrafts: (id) => mcpHasPendingDrafts(id),
+  shrink: (inst) => shrinkInstanceDisplayIfLarger(inst, 1024, 768),
+  log: (id, msg) => {
+    app.log.info(msg);
+    appendInstanceLog(id, msg);
+  },
+});
+
 // 续约/认领：无人持有、已超时、或本来就是我 → 我成为操作者；否则返回当前操作者。
 app.post('/api/instances/:id/control/beat', async (req, reply) => {
   const u = requireAuth(req, reply);
@@ -879,6 +895,7 @@ app.post('/api/instances/:id/control/beat', async (req, reply) => {
   const sup = supersededBy(id, viewerOf(req));
   if (sup) return reply.code(409).send(supersededBusy(sup));
   const now = Date.now();
+  idleShrinker.touch(id);
   const h = controlHolders.get(id);
   if (!h || now - h.at > CONTROL_TTL || h.userId === u.id) {
     controlHolders.set(id, { userId: u.id, username: u.username, at: now });
@@ -907,6 +924,7 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
   const sup = supersededBy(id, viewerOf(req));
   if (sup) return reply.code(409).send(supersededBusy(sup));
+  idleShrinker.touch(id);
   controlHolders.set(id, { userId: u.id, username: u.username, at: Date.now() });
   return { mine: true, holder: u.username };
 });
@@ -1539,12 +1557,14 @@ function trackActiveVncSocket(instId: string, socket: Socket) {
   }
   if (sockets.has(socket)) return;
   sockets.add(socket);
+  idleShrinker.touch(instId);
   appendInstanceLog(instId, `[vnc] 活跃观看连接=${sockets.size}`);
   socket.once('close', () => {
     const current = activeVncSockets.get(instId);
     if (!current) return;
     current.delete(socket);
     if (current.size === 0) activeVncSockets.delete(instId);
+    idleShrinker.touch(instId);
     appendInstanceLog(instId, `[vnc] 活跃观看连接=${current.size}`);
   });
 }
@@ -1692,7 +1712,7 @@ app.all('/desktop/:id', desktopHandler);
 app.all('/desktop/:id/*', desktopHandler);
 
 // ---------- 只读 MCP 端点（POST /mcp；未设 MCP_AUTH_TOKEN 时默认完全禁用） ----------
-registerMcp(app, {
+const mcpHandle = registerMcp(app, {
   allowedHosts: ALLOWED_HOSTS,
   panelVersion: CURRENT_VERSION,
   buildRevision: BUILD_REVISION || null,
@@ -1728,7 +1748,9 @@ registerMcp(app, {
     return { active: true, holder: h.username, ageMs };
   },
   hasActiveSession: (id) => hasActiveSession(id),
+  onInstanceActivity: (id) => idleShrinker.touch(id),
 });
+mcpHasPendingDrafts = mcpHandle.hasPendingDrafts;
 
 // ---------- 静态 SPA + 前端路由回退 ----------
 function setStaticCacheHeaders(reply: FastifyReply, pathName: string) {
@@ -1925,7 +1947,8 @@ const WATCHDOG_INTERVAL_SEC = Math.max(60, Number(process.env.WOC_WATCHDOG_INTER
 // VNC 响应性探测默认关闭（=0）。实测健康实例 ~1ms 响应，但偶发宿主级 CPU/IO 争用（如同机重 docker build）
 // 会让探测超时被误判为 stall 而重启正常实例，故默认不启用；需要时设为正整数 N（连续 N 次无响应才重启）开启。
 const HEALTH_FAIL_LIMIT = Math.max(0, Number(process.env.WOC_WATCHDOG_HEALTH_FAILS ?? 0));
-const WATCHDOG_ENABLED = WATCHDOG_INTERVAL_SEC > 0 && (DEFAULT_SOFT_MB > 0 || DEFAULT_HARD_MB > 0);
+const WATCHDOG_ENABLED =
+  WATCHDOG_INTERVAL_SEC > 0 && (DEFAULT_SOFT_MB > 0 || DEFAULT_HARD_MB > 0 || HEALTH_FAIL_LIMIT > 0 || IDLE_RESIZE_SEC > 0);
 
 // 单实例生效阈值：per-instance 覆盖优先；为 undefined 则用 env 默认。
 function effectiveLimits(inst: Instance): { soft: number; hard: number } {
@@ -1971,6 +1994,7 @@ if (WATCHDOG_ENABLED) {
       try {
         if ((await instanceRuntime(inst)) !== 'running') {
           healthFails.delete(inst.id);
+          idleShrinker.clear(inst.id);
           continue;
         }
         // 1) 内存阈值自愈（既有）：hard 强制 / soft 仅在无人会话时
@@ -1981,10 +2005,12 @@ if (WATCHDOG_ENABLED) {
           const viewers = activeVncViewerCount(inst.id);
           if (hard > 0 && mb >= hard) {
             await recover(inst, 'hard', `mem=${mb}MiB ≥ hard=${hard}MiB，强制重启（active=${active}, viewers=${viewers}）`);
+            idleShrinker.clear(inst.id);
             continue;
           }
           if (soft > 0 && mb >= soft && !active) {
             await recover(inst, 'soft', `mem=${mb}MiB ≥ soft=${soft}MiB 且无活跃会话，柔和重启`);
+            idleShrinker.clear(inst.id);
             continue;
           }
           if (soft > 0 && mb >= soft && active) {
@@ -1998,14 +2024,20 @@ if (WATCHDOG_ENABLED) {
           const healthy = await instanceHttpHealthy(inst);
           if (healthy) {
             healthFails.delete(inst.id);
-            continue;
+          } else {
+            const fails = (healthFails.get(inst.id) || 0) + 1;
+            healthFails.set(inst.id, fails);
+            app.log.warn(`[watchdog] ${inst.containerName} VNC 无响应（连续 ${fails}/${HEALTH_FAIL_LIMIT}）`);
+            if (fails >= HEALTH_FAIL_LIMIT) {
+              await recover(inst, 'unresponsive', `VNC 连续 ${fails} 次无响应（疑似 I/O/服务 stall），自愈重启`);
+              idleShrinker.clear(inst.id);
+              continue;
+            }
           }
-          const fails = (healthFails.get(inst.id) || 0) + 1;
-          healthFails.set(inst.id, fails);
-          app.log.warn(`[watchdog] ${inst.containerName} VNC 无响应（连续 ${fails}/${HEALTH_FAIL_LIMIT}）`);
-          if (fails >= HEALTH_FAIL_LIMIT) {
-            await recover(inst, 'unresponsive', `VNC 连续 ${fails} 次无响应（疑似 I/O/服务 stall），自愈重启`);
-          }
+        }
+        // 3) 安全空闲缩屏：无人观看、无控制锁、无待确认 MCP 草稿且空闲满 WOC_IDLE_RESIZE_SEC 秒后缩回 1024x768。
+        if (IDLE_RESIZE_SEC > 0) {
+          await idleShrinker.maybeShrink(inst);
         }
       } catch (e: any) {
         app.log.warn(`[watchdog] ${pub.id} 检查异常: ${e?.message || e}`);
@@ -2014,7 +2046,7 @@ if (WATCHDOG_ENABLED) {
   };
   setInterval(() => void tick(), WATCHDOG_INTERVAL_SEC * 1000).unref();
   console.log(
-    `[watchdog] 已启用 · soft=${DEFAULT_SOFT_MB} MiB · hard=${DEFAULT_HARD_MB} MiB · 间隔=${WATCHDOG_INTERVAL_SEC}s · VNC响应性探测=${HEALTH_FAIL_LIMIT > 0 ? `连续${HEALTH_FAIL_LIMIT}次` : '关闭'}`,
+    `[watchdog] 已启用 · soft=${DEFAULT_SOFT_MB} MiB · hard=${DEFAULT_HARD_MB} MiB · 间隔=${WATCHDOG_INTERVAL_SEC}s · VNC响应性探测=${HEALTH_FAIL_LIMIT > 0 ? `连续${HEALTH_FAIL_LIMIT}次` : '关闭'} · 空闲缩屏=${IDLE_RESIZE_SEC > 0 ? `${IDLE_RESIZE_SEC}s` : '关闭'}`,
   );
 }
 

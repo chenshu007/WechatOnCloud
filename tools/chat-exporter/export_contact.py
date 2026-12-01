@@ -265,31 +265,40 @@ def decrypt_db_snapshot(db_root: str, rel_path: str, key_hex: str, work_dir: str
     os.makedirs(plain_dir, exist_ok=True)
 
     dst_snap = os.path.join(snap_dir, safe_base)
-    for ext in ("", "-wal", "-shm"):
-        if os.path.exists(src + ext):
-            shutil.copy2(src + ext, dst_snap + ext)
+    try:
+        for ext in ("", "-wal", "-shm"):
+            if os.path.exists(src + ext):
+                shutil.copy2(src + ext, dst_snap + ext)
 
-    with open(dst_snap, "rb") as f:
-        salt_hex = f.read(16).hex()
-    dst_plain = os.path.join(plain_dir, safe_base)
-    sql = (
-        f'PRAGMA key = "x\'{key_hex}{salt_hex}\'";\n'
-        "PRAGMA cipher_compatibility = 4;\n"
-        f"ATTACH DATABASE '{dst_plain}' AS plaintext KEY '';\n"
-        "SELECT sqlcipher_export('plaintext');\n"
-        "DETACH DATABASE plaintext;\n"
-    )
-    proc = subprocess.run(
-        ["sqlcipher", dst_snap],
-        input=sql,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
-    if proc.returncode != 0 or not os.path.exists(dst_plain):
-        raise RuntimeError(f"Failed to decrypt {rel_path}: {proc.stderr.strip()}")
-    return dst_plain
+        with open(dst_snap, "rb") as f:
+            salt_hex = f.read(16).hex()
+        dst_plain = os.path.join(plain_dir, safe_base)
+        sql = (
+            f'PRAGMA key = "x\'{key_hex}{salt_hex}\'";\n'
+            "PRAGMA cipher_compatibility = 4;\n"
+            f"ATTACH DATABASE '{dst_plain}' AS plaintext KEY '';\n"
+            "SELECT sqlcipher_export('plaintext');\n"
+            "DETACH DATABASE plaintext;\n"
+        )
+        proc = subprocess.run(
+            ["sqlcipher", dst_snap],
+            input=sql,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not os.path.exists(dst_plain):
+            raise RuntimeError(f"Failed to decrypt {rel_path}: {proc.stderr.strip()}")
+        return dst_plain
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            snap_file = dst_snap + ext
+            if os.path.exists(snap_file):
+                try:
+                    os.remove(snap_file)
+                except OSError:
+                    pass
 
 
 def decompress_field(val: Any, ct_flag: int | None) -> str:
@@ -1159,44 +1168,32 @@ def verify_jsonl_integrity(jsonl_path: str, expected_count: int) -> int:
     """
     Validate that `jsonl_path` is strict UTF-8, every physical line is a single valid JSON object
     with no blank/broken lines, and physical line count equals `expected_count`.
+    Streams line-by-line in binary mode so RAM stays O(1) regardless of file size.
     """
     if not os.path.isfile(jsonl_path):
         raise RuntimeError(f"JSONL file missing: {jsonl_path}")
 
+    actual = 0
     with open(jsonl_path, "rb") as bf:
-        raw = bf.read()
+        for idx, raw_line in enumerate(bf, start=1):
+            line_with_nl = raw_line.decode("utf-8")  # Raises UnicodeDecodeError if any invalid UTF-8 / surrogates
+            if not line_with_nl.endswith("\n"):
+                raise RuntimeError(f"JSONL file does not end with newline: {jsonl_path}")
+            line = line_with_nl[:-1]
+            if not line or "\r" in line:
+                raise RuntimeError(f"Invalid empty or CR-containing JSONL line at {jsonl_path}:{idx}")
+            if len(line_with_nl.splitlines()) != 1:
+                raise RuntimeError(
+                    f"JSONL contains unescaped line separator characters at {jsonl_path}:{idx}"
+                )
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"Invalid JSON at {jsonl_path}:{idx}: {e}") from e
+            if not isinstance(obj, dict):
+                raise RuntimeError(f"JSONL line {jsonl_path}:{idx} is not a JSON object")
+            actual = idx
 
-    text = raw.decode("utf-8")  # Raises UnicodeDecodeError if any invalid UTF-8 / surrogates
-    if not text:
-        actual = 0
-        if actual != expected_count:
-            raise RuntimeError(
-                f"JSONL line count mismatch for {jsonl_path}: actual={actual}, expected={expected_count}"
-            )
-        return 0
-
-    if not text.endswith("\n"):
-        raise RuntimeError(f"JSONL file does not end with newline: {jsonl_path}")
-
-    lf_lines = text[:-1].split("\n")
-    uni_lines = text.splitlines()
-    if len(lf_lines) != len(uni_lines):
-        raise RuntimeError(
-            f"JSONL contains unescaped line separator characters in {jsonl_path}: "
-            f"lf_lines={len(lf_lines)}, splitlines={len(uni_lines)}"
-        )
-
-    for idx, line in enumerate(lf_lines, start=1):
-        if not line or "\r" in line:
-            raise RuntimeError(f"Invalid empty or CR-containing JSONL line at {jsonl_path}:{idx}")
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise RuntimeError(f"Invalid JSON at {jsonl_path}:{idx}: {e}") from e
-        if not isinstance(obj, dict):
-            raise RuntimeError(f"JSONL line {jsonl_path}:{idx} is not a JSON object")
-
-    actual = len(lf_lines)
     if actual != expected_count:
         raise RuntimeError(
             f"JSONL line count mismatch for {jsonl_path}: actual={actual}, expected={expected_count}"

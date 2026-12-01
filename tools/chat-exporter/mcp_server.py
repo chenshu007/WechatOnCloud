@@ -11,7 +11,9 @@ Exposes 7 tools:
   - get_emoji
 """
 import base64
+import collections
 import datetime
+import gc
 import hashlib
 import json
 import os
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +47,7 @@ HOST = os.environ.get("MCP_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MCP_PORT", "8765"))
 KEYS_FILE = os.environ.get("KEYS_FILE", "/secrets/keys.json")
 EXPORT_OUT = os.environ.get("EXPORT_OUT", "/output")
+EMOTICON_CACHE_TTL_SEC = max(0.0, float(os.environ.get("EMOTICON_CACHE_TTL_SEC", "600")))
 
 mcp = MCPServer("woc-chat-mcp")
 
@@ -147,6 +151,19 @@ def _parse_iso_bound(val: str, end_of_day: bool = False) -> datetime.datetime | 
     return dt
 
 
+def _remove_sqlite_files(db_path: str) -> None:
+    """Remove a temporary decrypted SQLite DB and any WAL/SHM sidecar files immediately."""
+    if not db_path:
+        return
+    for ext in ("", "-wal", "-shm"):
+        p = db_path + ext
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 @mcp.tool()
 def list_contacts(keyword: str = "", limit: int = 50) -> dict[str, Any]:
     """
@@ -155,6 +172,7 @@ def list_contacts(keyword: str = "", limit: int = 50) -> dict[str, Any]:
     """
     limit = max(1, min(int(limit), 200))
     kw = ec.normalize_unicode_text(keyword or "").strip().lower()
+    _evict_emoticon_cache_if_expired()
 
     with _EXPORT_LOCK:
         with open(KEYS_FILE, "r", encoding="utf-8") as kf:
@@ -166,23 +184,32 @@ def list_contacts(keyword: str = "", limit: int = 50) -> dict[str, Any]:
             contact_db = ec.decrypt_db_snapshot(
                 db_root, "contact/contact.db", keys["db_keys"]["contact/contact.db"], work_dir
             )
-            contacts = ec.load_contacts(contact_db)
+            try:
+                contacts = ec.load_contacts(contact_db)
+            finally:
+                _remove_sqlite_files(contact_db)
 
             msg_rels = sorted(r for r in keys["db_keys"] if re.match(r"^message/message_\d+\.db$", r))
             table_counts: dict[str, int] = {}
             for r in msg_rels:
                 mdb = ec.decrypt_db_snapshot(db_root, r, keys["db_keys"][r], work_dir)
-                conn = ec.connect_sqlite_utf8(mdb)
+                if not mdb:
+                    continue
                 try:
-                    for (tname,) in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
-                    ):
-                        cnt = conn.execute(f'SELECT count(*) FROM "{tname}"').fetchone()[0]
-                        table_counts[tname] = table_counts.get(tname, 0) + cnt
+                    conn = ec.connect_sqlite_utf8(mdb)
+                    try:
+                        for (tname,) in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
+                        ):
+                            cnt = conn.execute(f'SELECT count(*) FROM "{tname}"').fetchone()[0]
+                            table_counts[tname] = table_counts.get(tname, 0) + cnt
+                    finally:
+                        conn.close()
                 finally:
-                    conn.close()
+                    _remove_sqlite_files(mdb)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+            gc.collect()
 
     exported = _load_exported_manifests()
     items = []
@@ -246,41 +273,132 @@ def sync_contact(
     if not enable_stt:
         cmd.append("--no-stt")
 
-    with _EXPORT_LOCK:
-        proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    _evict_emoticon_cache_if_expired()
+    try:
+        with _EXPORT_LOCK:
+            proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
 
-    if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or "").strip()
-        return {"ok": False, "error": err_msg}
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "").strip()
+            return {"ok": False, "error": err_msg}
 
-    m = re.search(r"\[\+\] Export complete: (.+)", proc.stdout)
-    if not m:
+        m = re.search(r"\[\+\] Export complete: (.+)", proc.stdout)
+        if not m:
+            return {
+                "ok": False,
+                "error": "Export finished but output bundle path was not found",
+                "stdout": proc.stdout[-500:],
+            }
+
+        bundle_dir = m.group(1).strip()
+        manifest_path = os.path.join(bundle_dir, "manifest.json")
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
         return {
-            "ok": False,
-            "error": "Export finished but output bundle path was not found",
-            "stdout": proc.stdout[-500:],
+            "ok": True,
+            "bundle_name": os.path.basename(bundle_dir),
+            "account_wxid": manifest.get("account_wxid"),
+            "contact": manifest.get("contact"),
+            "mode": manifest.get("mode"),
+            "exported_at": manifest.get("exported_at"),
+            "total_messages": manifest.get("message_count"),
+            "new_messages": manifest.get("last_delta_count"),
+            "images": manifest.get("images"),
+            "new_images": manifest.get("last_delta_images"),
+            "videos": manifest.get("videos"),
+            "new_videos": manifest.get("last_delta_videos"),
+            "voice_stt": manifest.get("voice_stt"),
+            "watermark": manifest.get("watermark"),
         }
+    finally:
+        gc.collect()
 
-    bundle_dir = m.group(1).strip()
-    manifest_path = os.path.join(bundle_dir, "manifest.json")
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-    return {
-        "ok": True,
-        "bundle_name": os.path.basename(bundle_dir),
-        "account_wxid": manifest.get("account_wxid"),
-        "contact": manifest.get("contact"),
-        "mode": manifest.get("mode"),
-        "exported_at": manifest.get("exported_at"),
-        "total_messages": manifest.get("message_count"),
-        "new_messages": manifest.get("last_delta_count"),
-        "images": manifest.get("images"),
-        "new_images": manifest.get("last_delta_images"),
-        "videos": manifest.get("videos"),
-        "new_videos": manifest.get("last_delta_videos"),
-        "voice_stt": manifest.get("voice_stt"),
-        "watermark": manifest.get("watermark"),
-    }
+
+def _stream_read_messages(
+    fpath: str,
+    since_dt: datetime.datetime | None,
+    until_dt: datetime.datetime | None,
+    offset: int,
+    limit: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Stream a JSONL file and return (total_matched, page) retaining only [offset, offset + limit)."""
+    total = 0
+    page: list[dict[str, Any]] = []
+    end = offset + limit
+    with open(fpath, "r", encoding="utf-8", newline="\n") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                continue
+            obj = json.loads(line)
+            if since_dt or until_dt:
+                ts_str = obj.get("timestamp", "")
+                if ts_str:
+                    msg_dt = datetime.datetime.fromisoformat(ts_str)
+                    if since_dt and msg_dt < since_dt:
+                        continue
+                    if until_dt and msg_dt > until_dt:
+                        continue
+            if offset <= total < end:
+                page.append(obj)
+            total += 1
+    return total, page
+
+
+def _message_matches_keyword(msg: dict[str, Any], kwl: str) -> bool:
+    fields = (
+        str(msg.get("content", "")),
+        str(msg.get("transcript", "")),
+        str(msg.get("quote", {}).get("content", "") if isinstance(msg.get("quote"), dict) else ""),
+        str(msg.get("meta", {}).get("title", "") if isinstance(msg.get("meta"), dict) else ""),
+        str(msg.get("meta", {}).get("description", "") if isinstance(msg.get("meta"), dict) else ""),
+    )
+    return any(kwl in fld.lower() for fld in fields)
+
+
+def _stream_search_messages(fpath: str, kwl: str, limit: int) -> list[dict[str, Any]]:
+    """
+    Single-pass streaming keyword search over a JSONL file.
+    Retains a 2-message sliding window (`context_before`) and a small `pending` list collecting up to
+    2 trailing messages (`context_after`) per hit, stopping early once `limit` hits are complete.
+    """
+    hits: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    before_window: collections.deque[dict[str, Any]] = collections.deque(maxlen=2)
+    idx = 0
+
+    with open(fpath, "r", encoding="utf-8", newline="\n") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                continue
+            msg = json.loads(line)
+
+            if pending:
+                still_pending: list[dict[str, Any]] = []
+                for h in pending:
+                    h["context_after"].append(msg)
+                    if len(h["context_after"]) < 2:
+                        still_pending.append(h)
+                pending = still_pending
+
+            if len(hits) < limit and _message_matches_keyword(msg, kwl):
+                hit = {
+                    "index": idx,
+                    "message": msg,
+                    "context_before": list(before_window),
+                    "context_after": [],
+                }
+                hits.append(hit)
+                pending.append(hit)
+
+            if len(hits) >= limit and not pending:
+                break
+
+            before_window.append(msg)
+            idx += 1
+
+    return hits
 
 
 @mcp.tool()
@@ -327,25 +445,7 @@ def read_messages(
     except ValueError as e:
         return {"ok": False, "error": f"Invalid date format (use YYYY-MM-DD or ISO8601): {e}"}
 
-    matched = []
-    with open(fpath, "r", encoding="utf-8", newline="\n") as f:
-        for raw_line in f:
-            line = raw_line.rstrip("\r\n")
-            if not line:
-                continue
-            obj = json.loads(line)
-            if since_dt or until_dt:
-                ts_str = obj.get("timestamp", "")
-                if ts_str:
-                    msg_dt = datetime.datetime.fromisoformat(ts_str)
-                    if since_dt and msg_dt < since_dt:
-                        continue
-                    if until_dt and msg_dt > until_dt:
-                        continue
-            matched.append(obj)
-
-    total = len(matched)
-    page = matched[offset : offset + limit]
+    total, page = _stream_read_messages(fpath, since_dt, until_dt, offset, limit)
     return {
         "ok": True,
         "bundle_name": info["bundle_name"],
@@ -380,34 +480,7 @@ def search_messages(contact: str, keyword: str, limit: int = 30) -> dict[str, An
     if not os.path.isfile(fpath):
         return {"ok": False, "error": "messages.jsonl not found"}
 
-    all_msgs = []
-    with open(fpath, "r", encoding="utf-8", newline="\n") as f:
-        for raw_line in f:
-            line = raw_line.rstrip("\r\n")
-            if line:
-                all_msgs.append(json.loads(line))
-
-    kwl = kw.lower()
-    hits = []
-    for idx, msg in enumerate(all_msgs):
-        fields = [
-            str(msg.get("content", "")),
-            str(msg.get("transcript", "")),
-            str(msg.get("quote", {}).get("content", "") if isinstance(msg.get("quote"), dict) else ""),
-            str(msg.get("meta", {}).get("title", "") if isinstance(msg.get("meta"), dict) else ""),
-            str(msg.get("meta", {}).get("description", "") if isinstance(msg.get("meta"), dict) else ""),
-        ]
-        if any(kwl in fld.lower() for fld in fields):
-            hits.append(
-                {
-                    "index": idx,
-                    "message": msg,
-                    "context_before": all_msgs[max(0, idx - 2) : idx],
-                    "context_after": all_msgs[idx + 1 : min(len(all_msgs), idx + 3)],
-                }
-            )
-            if len(hits) >= limit:
-                break
+    hits = _stream_search_messages(fpath, kw.lower(), limit)
 
     return {
         "ok": True,
@@ -628,6 +701,33 @@ def _resolve_live_video_files(
     return mp4_found, thumb_found
 
 
+def _find_target_video_msg(
+    msg_path: str,
+    message_id: int | None = None,
+    video_key: str = "",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Stream messages.jsonl in O(1) RAM and return (target_msg, last_video_msg) with last-match-wins semantics."""
+    target_msg: dict[str, Any] | None = None
+    last_video_msg: dict[str, Any] | None = None
+    target_id = int(message_id) if message_id is not None else None
+    vkey_strip = video_key.strip() if video_key else ""
+    vkey_lower = vkey_strip.lower()
+
+    with open(msg_path, "r", encoding="utf-8", newline="\n") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                continue
+            m = json.loads(line)
+            if m.get("type") == "video":
+                last_video_msg = m
+                if target_id is not None and m.get("id") == target_id:
+                    target_msg = m
+                elif vkey_strip and (m.get("video_key") == vkey_strip or m.get("video_md5") == vkey_lower):
+                    target_msg = m
+    return target_msg, last_video_msg
+
+
 @mcp.tool()
 def get_video(
     contact: str,
@@ -654,22 +754,7 @@ def get_video(
     if not os.path.isfile(msg_path):
         return {"ok": False, "error": "messages.jsonl not found"}
 
-    target_msg: dict[str, Any] | None = None
-    video_msgs: list[dict[str, Any]] = []
-    with open(msg_path, "r", encoding="utf-8", newline="\n") as f:
-        for raw_line in f:
-            line = raw_line.rstrip("\r\n")
-            if not line:
-                continue
-            m = json.loads(line)
-            if m.get("type") == "video":
-                video_msgs.append(m)
-                if message_id is not None and m.get("id") == int(message_id):
-                    target_msg = m
-                elif video_key and (
-                    m.get("video_key") == video_key.strip() or m.get("video_md5") == video_key.strip().lower()
-                ):
-                    target_msg = m
+    target_msg, last_video_msg = _find_target_video_msg(msg_path, message_id=message_id, video_key=video_key)
 
     if target_msg is None:
         if message_id is not None or video_key.strip():
@@ -678,9 +763,9 @@ def get_video(
                 "error": f"No exported video message matched message_id={message_id}, video_key='{video_key}'. "
                 "Call sync_contact(incremental=False) if this video was exported before video metadata support.",
             }
-        if not video_msgs:
+        if last_video_msg is None:
             return {"ok": False, "error": f"No video messages found for contact '{contact}'."}
-        target_msg = video_msgs[-1]
+        target_msg = last_video_msg
 
     vkey = (target_msg.get("video_key") or video_key or "").strip()
     vym = (target_msg.get("video_ym") or "").strip()
@@ -783,7 +868,41 @@ _SAFE_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _ALLOWED_EMOJI_CDN_SUFFIXES = (".tc.qq.com", ".qpic.cn", ".qlogo.cn", ".weixin.qq.com")
 _MAX_CDN_EMOJI_BYTES = 15 * 1024 * 1024
 _EMOTICON_DB_CACHE_LOCK = threading.Lock()
-_EMOTICON_DB_CACHE: dict[str, Any] = {"sig": None, "store_files": {}, "non_store": {}, "captions": {}}
+_EMOTICON_DB_CACHE: dict[str, Any] = {
+    "sig": None,
+    "loaded_at": 0.0,
+    "store_files": {},
+    "non_store": {},
+    "captions": {},
+}
+
+
+def _reset_emoticon_cache_locked() -> None:
+    """Clear _EMOTICON_DB_CACHE entries in place (caller must hold _EMOTICON_DB_CACHE_LOCK)."""
+    _EMOTICON_DB_CACHE["sig"] = None
+    _EMOTICON_DB_CACHE["loaded_at"] = 0.0
+    _EMOTICON_DB_CACHE["store_files"] = {}
+    _EMOTICON_DB_CACHE["non_store"] = {}
+    _EMOTICON_DB_CACHE["captions"] = {}
+
+
+def _evict_emoticon_cache_if_expired(now: float | None = None) -> bool:
+    """
+    Evict _EMOTICON_DB_CACHE if its entry has exceeded EMOTICON_CACHE_TTL_SEC.
+    Returns True if an entry was evicted (and runs gc.collect() outside the lock).
+    """
+    ts = time.monotonic() if now is None else now
+    ttl = max(0.0, float(EMOTICON_CACHE_TTL_SEC))
+    evicted = False
+    with _EMOTICON_DB_CACHE_LOCK:
+        if _EMOTICON_DB_CACHE["sig"] is not None:
+            age = ts - float(_EMOTICON_DB_CACHE.get("loaded_at", 0.0))
+            if ttl <= 0.0 or age >= ttl:
+                _reset_emoticon_cache_locked()
+                evicted = True
+    if evicted:
+        gc.collect()
+    return evicted
 
 
 def _get_wechat_root() -> str:
@@ -819,17 +938,20 @@ def _get_emoticon_aes_key() -> str:
 
 def _load_emoticon_db_index(wechat_root: str) -> dict[str, Any]:
     """
-    Lazily decrypt emoticon.db (cached by db+wal mtime/size) to resolve:
+    Lazily decrypt emoticon.db (cached by db+wal mtime/size with TTL eviction) to resolve:
       - store_files: md5 -> {package_id, emoticon_offset, emoticon_size, thumb_offset, thumb_size}
       - non_store: md5 -> {cdn_url, encrypt_url, aes_key, thumb_url, product_id}
       - captions: md5 -> clean caption
     """
     empty = {"store_files": {}, "non_store": {}, "captions": {}}
+    now = time.monotonic()
     if not wechat_root or not os.path.isfile(KEYS_FILE):
+        _evict_emoticon_cache_if_expired(now=now)
         return empty
     db_root = os.path.join(wechat_root, "db_storage")
     db_file = os.path.join(db_root, "emoticon", "emoticon.db")
     if not os.path.isfile(db_file):
+        _evict_emoticon_cache_if_expired(now=now)
         return empty
 
     def _stat_sig(p: str) -> tuple[int, int]:
@@ -840,13 +962,26 @@ def _load_emoticon_db_index(wechat_root: str) -> dict[str, Any]:
             return (0, 0)
 
     sig = (db_file, _stat_sig(db_file), _stat_sig(db_file + "-wal"))
+    ttl = max(0.0, float(EMOTICON_CACHE_TTL_SEC))
+    evicted = False
     with _EMOTICON_DB_CACHE_LOCK:
-        if _EMOTICON_DB_CACHE["sig"] == sig:
-            return {
-                "store_files": _EMOTICON_DB_CACHE["store_files"],
-                "non_store": _EMOTICON_DB_CACHE["non_store"],
-                "captions": _EMOTICON_DB_CACHE["captions"],
-            }
+        if _EMOTICON_DB_CACHE["sig"] is not None:
+            age = now - float(_EMOTICON_DB_CACHE.get("loaded_at", 0.0))
+            if ttl <= 0.0 or age >= ttl:
+                _reset_emoticon_cache_locked()
+                evicted = True
+            elif _EMOTICON_DB_CACHE["sig"] == sig:
+                return {
+                    "store_files": _EMOTICON_DB_CACHE["store_files"],
+                    "non_store": _EMOTICON_DB_CACHE["non_store"],
+                    "captions": _EMOTICON_DB_CACHE["captions"],
+                }
+            else:
+                # DB changed; drop stale cache before decrypting refreshed copy
+                _reset_emoticon_cache_locked()
+                evicted = True
+    if evicted:
+        gc.collect()
 
     try:
         with open(KEYS_FILE, "r", encoding="utf-8") as f:
@@ -908,11 +1043,16 @@ def _load_emoticon_db_index(wechat_root: str) -> dict[str, Any]:
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
+    loaded_at = time.monotonic()
     with _EMOTICON_DB_CACHE_LOCK:
-        _EMOTICON_DB_CACHE["sig"] = sig
-        _EMOTICON_DB_CACHE["store_files"] = store_files
-        _EMOTICON_DB_CACHE["non_store"] = non_store
-        _EMOTICON_DB_CACHE["captions"] = captions
+        if max(0.0, float(EMOTICON_CACHE_TTL_SEC)) > 0.0:
+            _EMOTICON_DB_CACHE["sig"] = sig
+            _EMOTICON_DB_CACHE["loaded_at"] = loaded_at
+            _EMOTICON_DB_CACHE["store_files"] = store_files
+            _EMOTICON_DB_CACHE["non_store"] = non_store
+            _EMOTICON_DB_CACHE["captions"] = captions
+        else:
+            _reset_emoticon_cache_locked()
     return {"store_files": store_files, "non_store": non_store, "captions": captions}
 
 
@@ -1318,6 +1458,32 @@ def _render_emoticon_frames(
         }
 
 
+def _find_target_emoji_msg(
+    msg_path: str,
+    message_id: int | None = None,
+    req_md5: str = "",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Stream messages.jsonl in O(1) RAM and return (target_msg, last_emoji_msg) with last-match-wins semantics."""
+    target_msg: dict[str, Any] | None = None
+    last_emoji_msg: dict[str, Any] | None = None
+    target_id = int(message_id) if message_id is not None else None
+    md5_clean = (req_md5 or "").strip().lower()
+
+    with open(msg_path, "r", encoding="utf-8", newline="\n") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                continue
+            m = json.loads(line)
+            if m.get("type") == "emoji":
+                last_emoji_msg = m
+                if target_id is not None and m.get("id") == target_id:
+                    target_msg = m
+                elif md5_clean and (m.get("emoji_md5") or "").strip().lower() == md5_clean:
+                    target_msg = m
+    return target_msg, last_emoji_msg
+
+
 @mcp.tool()
 def get_emoji(
     contact: str = "",
@@ -1364,19 +1530,7 @@ def get_emoji(
             except Exception:
                 pass
 
-        emoji_msgs: list[dict[str, Any]] = []
-        with open(msg_path, "r", encoding="utf-8", newline="\n") as f:
-            for raw_line in f:
-                line = raw_line.rstrip("\r\n")
-                if not line:
-                    continue
-                m = json.loads(line)
-                if m.get("type") == "emoji":
-                    emoji_msgs.append(m)
-                    if message_id is not None and m.get("id") == int(message_id):
-                        target_msg = m
-                    elif req_md5 and (m.get("emoji_md5") or "").strip().lower() == req_md5:
-                        target_msg = m
+        target_msg, last_emoji_msg = _find_target_emoji_msg(msg_path, message_id=message_id, req_md5=req_md5)
 
         if target_msg is None:
             if message_id is not None:
@@ -1385,9 +1539,9 @@ def get_emoji(
                     "error": f"No exported emoji message matched message_id={message_id} for contact '{contact_clean}'.",
                 }
             if not req_md5:
-                if not emoji_msgs:
+                if last_emoji_msg is None:
                     return {"ok": False, "error": f"No emoji messages found for contact '{contact_clean}'."}
-                target_msg = emoji_msgs[-1]
+                target_msg = last_emoji_msg
     elif not req_md5:
         return {"ok": False, "error": "Provide either contact or a 32-char hex emoji_md5."}
 

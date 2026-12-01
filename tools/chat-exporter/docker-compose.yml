@@ -4,6 +4,7 @@ services:
     container_name: woc-chat-mcp
     restart: unless-stopped
     command: ["python3", "-u", "/app/mcp_server.py"]
+    mem_limit: 512m
     ports:
       - "${MCP_PORT:-8765}:8765"
     env_file:
@@ -13,6 +14,7 @@ services:
       PYTHONUTF8: "1"
       LANG: "C.UTF-8"
       LC_ALL: "C.UTF-8"
+      MALLOC_ARENA_MAX: "2"
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "8765"
       EXPORT_UID: "${EXPORT_UID:-1000}"
